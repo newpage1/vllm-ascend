@@ -463,7 +463,7 @@ class TestMooncakeConnectorDegradation(unittest.TestCase):
             request_id="req-local-only",
             prompt_token_ids=[1, 2, 3],
             kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True},
-            status=RequestStatus.WAITING_FOR_REMOTE_KV,
+            status=RequestStatus.WAITING_FOR_REMOTE_KVS,
         )
 
         connector.on_new_request(request)
@@ -481,7 +481,7 @@ class TestMooncakeConnectorDegradation(unittest.TestCase):
             request_id="req-remote",
             prompt_token_ids=[1, 2, 3],
             kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True},
-            status=RequestStatus.WAITING_FOR_REMOTE_KV,
+            status=RequestStatus.WAITING_FOR_REMOTE_KVS,
         )
 
         connector.on_new_request(request)

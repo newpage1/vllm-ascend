@@ -667,7 +667,7 @@ class KVCacheRecvingThread(threading.Thread):
         request_id = req_meta["request_id"]
         with self.request_task_counts_lock:
             self.request_task_counts[request_id] += 1
-            if any(req_meta["local_block_ids"]):
+            if any(req_meta.get("local_block_ids") or ()):
                 self._data_pulls.add(request_id)
             if req_meta["all_task_done"]:
                 self.finished_request_markers.add(request_id)

@@ -256,6 +256,7 @@ class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
 
     def _make_thread(self, hbm_on_failure: bool) -> KVCacheStoreSendingThread:
         thread = object.__new__(KVCacheStoreSendingThread)
+        threading.Thread.__init__(thread, name="test-sending-thread")
         thread.m_store = MagicMock()
         thread.ready_event = threading.Event()
         thread.request_queue = queue.Queue()
@@ -274,7 +275,6 @@ class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
         thread._saved_offsets = {}
         thread._retry_token_ids = {}
         thread.tp_rank = 0
-        thread.name = "test-sending-thread"
         thread.worker = None
         return thread
 
@@ -375,6 +375,7 @@ class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
         thread.add_stored_request(request)
         thread._handle_stored_request = MagicMock()
 
+        thread.request_queue.put(request)
         thread._handle_request(request)
 
         thread._handle_stored_request.assert_not_called()
@@ -389,6 +390,7 @@ class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
         thread.add_stored_request(request)
         thread._handle_stored_request = MagicMock(return_value=False)
 
+        thread.request_queue.put(request)
         thread._handle_request(request)
 
         self.assertTrue(thread.save_disabled.is_set())
@@ -404,6 +406,7 @@ class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
         )
 
         with self.assertRaises(QuiescedStoreError):
+            thread.request_queue.put(request)
             thread._handle_request(request)
 
         self.assertTrue(thread.save_disabled.is_set())
@@ -418,6 +421,7 @@ class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
         thread._handle_stored_request = MagicMock(side_effect=UnknownStoreOwnership("put raised"))
 
         with self.assertRaises(UnknownStoreOwnership):
+            thread.request_queue.put(request)
             thread._handle_request(request)
 
         # The job stays registered: the released-block fence must keep

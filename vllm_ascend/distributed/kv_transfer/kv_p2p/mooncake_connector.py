@@ -1659,7 +1659,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
-        if self._local_only:
+        if getattr(self, "_local_only", False):
             # The gateway supplies the original complete prompt to a
             # local-capable replica. Clear the flags before any
             # producer-specific prompt truncation or lookup.
