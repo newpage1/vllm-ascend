@@ -57,7 +57,6 @@ def resolve_store_failure_policy(
     *,
     use_layerwise: bool,
     tp_mismatch: bool,
-    load_async: bool,
 ) -> bool:
     """Resolve the store_failure_policy switch shared with the vLLM side.
 
@@ -71,10 +70,21 @@ def resolve_store_failure_policy(
     register the variable; on such a vLLM only the explicit extra config
     can select ``preserve``.
 
-    Modes that do not implement the HBM fallback (layerwise, TP mismatch,
-    sync loads) keep the fatal semantics with a loud warning unless the
-    policy was set explicitly, in which case startup fails fast instead of
-    silently degrading.
+    The fallback only changes how a failed *store* (PUT) is handled, and that
+    path does not depend on the load mode: the sending thread quiesces, the
+    save fence stops raising, ``store_unavailable`` reaches the scheduler and
+    the pool degrades to HBM-only. A failed *load* is already contained in
+    both modes: the backends return ``None``/error codes instead of raising,
+    the worker records failed requests or invalid block ids, and the engine
+    recomputes the affected blocks (or fails the request closed under the KV
+    load failure policy) without terminating. Sync loads (``load_async=False``,
+    Ascend's default) are therefore supported; the old guard that fell back to
+    ``preserve`` for them left the shipped default configuration without any
+    degradation.
+
+    Layerwise and TP-mismatch modes do not implement the store fallback yet, so
+    they keep the fatal semantics with a loud warning unless the policy was set
+    explicitly, in which case startup fails fast instead of silently degrading.
     """
     policy = extra_config.get(
         "store_failure_policy",
@@ -83,15 +93,13 @@ def resolve_store_failure_policy(
     if policy not in ("preserve", "hbm_only"):
         raise ValueError("store_failure_policy must be preserve or hbm_only")
     hbm_on_failure = policy == "hbm_only"
-    if hbm_on_failure and (use_layerwise or tp_mismatch or not load_async):
+    if hbm_on_failure and (use_layerwise or tp_mismatch):
         if "store_failure_policy" in extra_config:
-            raise ValueError(
-                "store_failure_policy=hbm_only requires non-layerwise async loads and matched TP"
-            )
+            raise ValueError("store_failure_policy=hbm_only requires non-layerwise loads and matched TP")
         logger.warning(
-            "store_failure_policy defaults to hbm_only, but layerwise, "
-            "TP-mismatch or sync-load modes do not implement the HBM "
-            "fallback; keeping preserve semantics for this instance "
+            "store_failure_policy defaults to hbm_only, but layerwise or "
+            "TP-mismatch modes do not implement the HBM fallback; keeping "
+            "preserve semantics for this instance "
             "(set store_failure_policy explicitly to silence this)"
         )
         hbm_on_failure = False
@@ -205,7 +213,6 @@ class KVPoolScheduler:
             extra_config,
             use_layerwise=self.use_layerwise,
             tp_mismatch=self.tp_mismatch,
-            load_async=self.load_async,
         )
 
         if self.use_layerwise:

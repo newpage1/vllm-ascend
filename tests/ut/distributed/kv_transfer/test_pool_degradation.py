@@ -24,11 +24,14 @@ lookups and saves stop touching the external store.
 
 import threading
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import vllm.envs as envs
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KVCacheStoreSendingThread,
+    QuiescedStoreError,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
 )
@@ -38,7 +41,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
-_SUPPORTED_MODE = {"use_layerwise": False, "tp_mismatch": False, "load_async": True}
+# Ascend ships load_async=False (sync loads). The store fallback does not
+# depend on how loads are issued, so the default shape is a supported mode.
+_SUPPORTED_MODE = {"use_layerwise": False, "tp_mismatch": False}
 
 
 class TestResolveStoreFailurePolicy(unittest.TestCase):
@@ -64,13 +69,9 @@ class TestResolveStoreFailurePolicy(unittest.TestCase):
 
     def test_explicit_extra_config_overrides_env(self):
         self._set_env(False)
-        self.assertTrue(
-            resolve_store_failure_policy({"store_failure_policy": "hbm_only"}, **_SUPPORTED_MODE)
-        )
+        self.assertTrue(resolve_store_failure_policy({"store_failure_policy": "hbm_only"}, **_SUPPORTED_MODE))
         self._set_env(True)
-        self.assertFalse(
-            resolve_store_failure_policy({"store_failure_policy": "preserve"}, **_SUPPORTED_MODE)
-        )
+        self.assertFalse(resolve_store_failure_policy({"store_failure_policy": "preserve"}, **_SUPPORTED_MODE))
 
     def test_env_zero_selects_preserve(self):
         self._set_env(False)
@@ -88,28 +89,34 @@ class TestResolveStoreFailurePolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "store_failure_policy"):
             resolve_store_failure_policy({"store_failure_policy": "bogus"}, **_SUPPORTED_MODE)
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.logger")
+    def test_sync_load_mode_does_not_warn_about_missing_fallback(self, mocked_logger: MagicMock):
+        # The old guard treated the shipped default (load_async=False) as an
+        # unsupported mode, logged this warning and returned preserve, which is
+        # what made "the default degrades to HBM-only" untrue.
+        self._set_env(True)
+        self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+        mocked_logger.warning.assert_not_called()
+
     def test_explicit_hbm_only_in_unsupported_mode_fails_fast(self):
         with self.assertRaisesRegex(ValueError, "non-layerwise"):
             resolve_store_failure_policy(
                 {"store_failure_policy": "hbm_only"},
                 use_layerwise=True,
                 tp_mismatch=False,
-                load_async=True,
             )
         with self.assertRaisesRegex(ValueError, "matched TP"):
             resolve_store_failure_policy(
                 {"store_failure_policy": "hbm_only"},
                 use_layerwise=False,
                 tp_mismatch=True,
-                load_async=True,
             )
 
     def test_defaulted_hbm_only_in_unsupported_mode_keeps_preserve(self):
         self._set_env(True)
         for flags in (
-            {"use_layerwise": True, "tp_mismatch": False, "load_async": True},
-            {"use_layerwise": False, "tp_mismatch": True, "load_async": True},
-            {"use_layerwise": False, "tp_mismatch": False, "load_async": False},
+            {"use_layerwise": True, "tp_mismatch": False},
+            {"use_layerwise": False, "tp_mismatch": True},
         ):
             self.assertFalse(resolve_store_failure_policy({}, **flags))
 
@@ -144,11 +151,16 @@ class TestStoreWorkerMetadata(unittest.TestCase):
 class TestKVPoolWorkerMetadata(unittest.TestCase):
     """build_connector_worker_meta reports store_unavailable under hbm_only."""
 
-    def _make_sending_thread(self, completed: dict[int, int] | None, degraded: bool) -> KVCacheStoreSendingThread:
+    def _make_sending_thread(
+        self, completed: dict[int, int] | None, degraded: bool, hbm_on_failure: bool = True
+    ) -> KVCacheStoreSendingThread:
         thread = object.__new__(KVCacheStoreSendingThread)
         thread.completed_events = dict(completed or {})
         thread.completed_events_lock = threading.Lock()
         thread.save_disabled = threading.Event()
+        thread._request_submit_lock = threading.Lock()
+        thread.hbm_on_failure = hbm_on_failure
+        thread._fatal_error = None
         if degraded:
             thread.save_disabled.set()
         return thread
@@ -189,6 +201,31 @@ class TestKVPoolWorkerMetadata(unittest.TestCase):
         worker.kv_send_thread = self._make_sending_thread(None, degraded=True)
 
         self.assertIsNone(worker.build_connector_worker_meta())
+
+    def test_sync_load_mode_reports_unavailability(self):
+        # load_async=False is the shipped default; the metadata signal must
+        # still reach the scheduler after a store failure.
+        worker = self._make_worker(hbm_on_failure=True)
+        worker.load_async = False
+        worker.kv_send_thread = self._make_sending_thread(None, degraded=True)
+
+        meta = worker.build_connector_worker_meta()
+
+        self.assertIsInstance(meta, AscendStoreKVConnectorWorkerMetadata)
+        self.assertTrue(meta.store_unavailable)
+
+    def test_store_failure_does_not_raise_in_sync_load_mode(self):
+        # The save fence must complete instead of killing EngineCore, both for
+        # async and for the shipped sync-load deployment (load_async=False).
+        worker = self._make_worker(hbm_on_failure=True)
+        worker.load_async = False
+        thread = self._make_sending_thread(None, degraded=True)
+        thread._fatal_error = QuiescedStoreError("put failed keys")
+        worker.kv_send_thread = thread
+
+        thread.raise_if_failed()
+
+        self.assertTrue(worker.build_connector_worker_meta().store_unavailable)
 
 
 class TestKVPoolSchedulerDegradation(unittest.TestCase):
@@ -258,6 +295,24 @@ class TestKVPoolSchedulerDegradation(unittest.TestCase):
 
         self.assertFalse(scheduler._degraded)
         scheduler.update_finished_recving.assert_called_once_with(set())
+
+    def test_sync_load_mode_degrades_and_turns_lookups_into_misses(self):
+        # End-to-end shape of the default deployment: sync loads, a failed
+        # store reported by the worker, the scheduler latching HBM-only, and
+        # the next request scheduled as a plain cache miss (recompute).
+        scheduler = self._make_scheduler(hbm_on_failure=True, degraded=False)
+        scheduler.load_async = False
+        connector_output = MagicMock()
+        connector_output.finished_recving = set()
+        connector_output.kv_connector_worker_meta = AscendStoreKVConnectorWorkerMetadata({}, True)
+
+        scheduler.update_connector_output(connector_output)
+
+        scheduler._lookup_external_hit_tokens = MagicMock(side_effect=AssertionError("must not be called"))
+        request = MagicMock()
+        request.request_id = "r-sync"
+        self.assertTrue(scheduler._degraded)
+        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
 
     def test_update_connector_output_latches_only_once(self):
         scheduler = self._make_scheduler(hbm_on_failure=True, degraded=False)
