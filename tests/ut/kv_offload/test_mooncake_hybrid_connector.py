@@ -61,6 +61,8 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.request_task_counts = defaultdict(int)
         thread.finished_request_markers = set()
         thread.request_task_counts_lock = threading.Lock()
+        thread._data_pulls = set()
+        thread._failed_pulls = set()
         return thread
 
     def test_group_transfer_and_completion(self):
@@ -320,6 +322,199 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         )
         self.assertIn(peer_key, thread.active_peer_request_handlers)
         thread.executor.submit.assert_called_once_with(thread._handle_peer_requests, peer_key)
+
+
+class TestHybridFailedPullReporting(unittest.TestCase):
+    """D-side pull failures must surface through failed_recving, not silence."""
+
+    def _make_thread(self):
+        thread = object.__new__(KVCacheRecvingThread)
+        thread.use_hybrid = True
+        thread.tp_rank = 0
+        thread._prefill_pp_size = 1
+        thread.hma_group_size = 2
+        thread.kv_cache_specs = [MagicMock(), MagicMock(spec=MambaSpec)]
+        thread.task_tracker = KVCacheTaskTracker()
+        thread.request_queue = queue.Queue()
+        thread.proc_not_transfer_request = {}
+        thread.proc_not_transfer_request_lock = threading.Lock()
+        thread.side_channel_port = thread.local_handshake_port = 32000
+        thread.local_engine_id = "decode"
+        thread.remote_metadata_lock = threading.Lock()
+        thread.kv_caches_base_addr = {
+            "decode": {32000: [0x1000, 0x2000, 0x3000]},
+            "prefill": {31002: [0x4000, 0x5000, 0x6000]},
+        }
+        thread.remote_te_port = {"prefill": {31002: 7777}}
+        thread.addr_group_idx = [[0], [0], [1]]
+        thread.block_len_per_addr = [16, 8, 32]
+        thread.block_stride_per_addr = [32, 16, 64]
+        thread.engine = MagicMock()
+        thread._send_done_recv_signal = MagicMock()
+        thread.request_task_counts = defaultdict(int)
+        thread.finished_request_markers = set()
+        thread.request_task_counts_lock = threading.Lock()
+        thread._data_pulls = set()
+        thread._failed_pulls = set()
+        return thread
+
+    def _submit(self, thread, request_id, local_block_ids, remote_request_id, all_task_done=True):
+        thread.add_request(
+            request_id=request_id,
+            remote_request_id=remote_request_id,
+            local_block_ids=local_block_ids,
+            remote_block_ids=([1, 2], [3]),
+            remote_engine_id="prefill",
+            remote_host="192.0.2.1",
+            remote_handshake_port=31002,
+            offset=0,
+            tp_num_need_pulls=1,
+            all_task_done=all_task_done,
+        )
+        req_meta = thread.request_queue.get_nowait()
+        thread._mark_request_task_submitted(req_meta)
+        return req_meta
+
+    def test_failed_data_pull_is_reported_as_failed_recving(self):
+        thread = self._make_thread()
+        request_id = "decode-failed-pull"
+        thread.engine.batch_transfer_sync_read.return_value = -1
+        thread.task_tracker.add_req_to_process(request_id)
+
+        req_meta = self._submit(thread, request_id, ([2, 3], [4]), "prefill-failed-pull")
+        with patch(
+            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
+        ):
+            thread._handle_request(req_meta)
+
+        finished = thread.get_and_clear_finished_requests()
+        self.assertEqual(finished, {request_id})
+        # The failure is reported alongside the completion so the scheduler
+        # can apply kv_load_failure_policy instead of trusting the KV.
+        self.assertEqual(thread.take_failed(finished), {request_id})
+        self.assertEqual(thread.take_failed(finished), set())
+        self.assertFalse(thread.task_tracker.reqs_to_process)
+
+    def test_notification_only_failure_is_not_reported(self):
+        thread = self._make_thread()
+        request_id = "decode-notification-only"
+        thread.task_tracker.add_req_to_process(request_id)
+
+        req_meta = self._submit(thread, request_id, ([], []), "prefill-notification-only")
+        with (
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
+            ) as log_exception,
+            patch.object(
+                thread,
+                "_transfer_kv_cache_all_groups",
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            thread._handle_request(req_meta)
+
+        self.assertEqual(log_exception.call_count, 1)
+        finished = thread.get_and_clear_finished_requests()
+        self.assertEqual(finished, {request_id})
+        # A notification-only task carries no KV, so its failure must not
+        # mark the request as a failed receive.
+        self.assertEqual(thread.take_failed(finished), set())
+
+    def test_take_failed_intersects_done_and_keeps_rest(self):
+        thread = self._make_thread()
+        thread._failed_pulls = {"req-a", "req-b"}
+        self.assertEqual(thread.take_failed({"req-b", "req-unrelated"}), {"req-b"})
+        self.assertEqual(thread._failed_pulls, {"req-a"})
+        self.assertEqual(thread.take_failed({"req-a", "req-c"}), {"req-a"})
+        self.assertEqual(thread._failed_pulls, set())
+
+    def test_final_task_without_blocks_still_completes_data_pull(self):
+        thread = self._make_thread()
+        request_id = "decode-mixed-tasks"
+        thread.engine.batch_transfer_sync_read.return_value = 0
+        thread.task_tracker.add_req_to_process(request_id)
+
+        first = self._submit(thread, request_id, ([2, 3], [4]), "prefill-mixed", all_task_done=False)
+        thread._handle_request(first)
+        self.assertEqual(thread.get_and_clear_finished_requests(), set())
+
+        final = self._submit(thread, request_id, ([], []), "prefill-mixed", all_task_done=True)
+        thread._handle_request(final)
+        # The last task is notification-only, but the request already pulled
+        # data: it must still complete the tracker exactly like the old code.
+        self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
+        self.assertFalse(thread.task_tracker.reqs_to_process)
+        self.assertFalse(thread.request_task_counts)
+
+
+class TestMooncakeConnectorDegradation(unittest.TestCase):
+    """local_only mode and get_transfer_results failed-recving wiring."""
+
+    def _make_connector(self):
+        connector = object.__new__(MooncakeConnector)
+        connector.connector_scheduler = MagicMock()
+        connector.connector_worker = None
+        return connector
+
+    def test_local_only_on_new_request_clears_remote_flags(self):
+        connector = self._make_connector()
+        connector._local_only = True
+        request = MockRequest(
+            request_id="req-local-only",
+            prompt_token_ids=[1, 2, 3],
+            kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True},
+            status=RequestStatus.WAITING_FOR_REMOTE_KV,
+        )
+
+        connector.on_new_request(request)
+
+        self.assertEqual(
+            request.kv_transfer_params,
+            {"do_remote_prefill": False, "do_remote_decode": False},
+        )
+        connector.connector_scheduler.on_new_request.assert_not_called()
+
+    def test_local_only_disabled_forwards_to_scheduler(self):
+        connector = self._make_connector()
+        connector._local_only = False
+        request = MockRequest(
+            request_id="req-remote",
+            prompt_token_ids=[1, 2, 3],
+            kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True},
+            status=RequestStatus.WAITING_FOR_REMOTE_KV,
+        )
+
+        connector.on_new_request(request)
+
+        connector.connector_scheduler.on_new_request.assert_called_once_with(request)
+        self.assertTrue(request.kv_transfer_params["do_remote_prefill"])
+
+    def test_get_transfer_results_reports_failed_recving(self):
+        connector = self._make_connector()
+        connector.connector_worker = MagicMock()
+        connector.connector_worker.get_finished.return_value = (set(), {"req-failed"})
+        recving_thread = object.__new__(KVCacheRecvingThread)
+        recving_thread.request_task_counts_lock = threading.Lock()
+        recving_thread._failed_pulls = {"req-failed"}
+        connector.connector_worker.kv_recv_thread = recving_thread
+
+        results = connector.get_transfer_results(set())
+
+        self.assertEqual(results.finished_sending, set())
+        self.assertEqual(results.finished_recving, {"req-failed"})
+        self.assertEqual(results.failed_recving, {"req-failed"})
+        self.assertEqual(recving_thread._failed_pulls, set())
+
+    def test_get_transfer_results_without_recving_thread(self):
+        connector = self._make_connector()
+        connector.connector_worker = MagicMock()
+        connector.connector_worker.get_finished.return_value = ({"req-sent"}, set())
+        connector.connector_worker.kv_recv_thread = None
+
+        results = connector.get_transfer_results(set())
+
+        self.assertEqual(results.finished_sending, {"req-sent"})
+        self.assertEqual(results.failed_recving, set())
 
 
 class TestMooncakeHybridConnectorWorker(unittest.TestCase):

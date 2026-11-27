@@ -30,6 +30,9 @@ from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
+    MooncakePullConnectorScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     MAX_REQUESTS_PER_PEER_HANDLER,
     GroupPull,
@@ -5465,6 +5468,43 @@ def test_head_reformat_preserves_token_head_order_at_scatter_boundary(monkeypatc
     assert captured[0]["value_cache"] is v_cache
     assert captured[0]["slot_mapping"] is slots
     assert captured[0]["cache_mode"] == "Norm"
+
+
+class TestPullSchedulerLocalOnlyMode:
+    """legacy_pull_mode=local_only keeps new requests on HBM.
+
+    The cold-start HBM fallback clears do_remote_prefill/do_remote_decode
+    before the base scheduler can truncate the prompt or plan a remote pull.
+    """
+
+    def _make_scheduler(self, legacy_pull_mode: str) -> MooncakePullConnectorScheduler:
+        scheduler = object.__new__(MooncakePullConnectorScheduler)
+        scheduler.kv_transfer_config = MagicMock()
+        scheduler.kv_transfer_config.get_from_extra_config.side_effect = (
+            lambda key, default: {"legacy_pull_mode": legacy_pull_mode}.get(key, default)
+        )
+        return scheduler
+
+    def test_local_only_clears_remote_flags_without_truncation(self):
+        scheduler = self._make_scheduler("local_only")
+        scheduler.need_truncate = False
+        request = MagicMock()
+        request.kv_transfer_params = {"do_remote_prefill": True, "do_remote_decode": True}
+
+        scheduler.on_new_request(request)
+
+        assert request.kv_transfer_params == {"do_remote_prefill": False, "do_remote_decode": False}
+
+    def test_preserve_mode_keeps_remote_flags(self):
+        scheduler = self._make_scheduler("preserve")
+        scheduler.need_truncate = False
+        request = MagicMock()
+        request.kv_transfer_params = {"do_remote_prefill": True, "do_remote_decode": True}
+
+        scheduler.on_new_request(request)
+
+        assert request.kv_transfer_params["do_remote_prefill"] is True
+        assert request.kv_transfer_params["do_remote_decode"] is True
 
 
 if __name__ == "__main__":

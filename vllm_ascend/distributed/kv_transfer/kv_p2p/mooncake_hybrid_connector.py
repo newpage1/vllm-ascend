@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.parallel_state import (
@@ -273,7 +274,11 @@ class KVCacheTaskTracker:
                 self.delayed_free_requests.popitem(last=False)
                 self.reqs_to_process.discard(request_id)
                 expired_requests.add(request_id)
-                logger.info(
+                # warning (not info) so operators running with
+                # --log-level=warning still see forced releases; the KV
+                # blocks are freed on the P side while a late D pull may
+                # still target them (no lease protocol in this connector).
+                logger.warning(
                     "Force freed expired request: %s. "
                     "Reason: Request exceeded timeout threshold (%s seconds). "
                     "Action: Resources have been forcibly released to prevent memory leak.",
@@ -509,6 +514,14 @@ class KVCacheRecvingThread(threading.Thread):
         self.request_task_counts: defaultdict[str, int] = defaultdict(int)
         self.finished_request_markers: set[str] = set()
         self.request_task_counts_lock = threading.Lock()
+        # Requests whose KV pull actually moves data (non-empty local block
+        # ids). Only these may be reported as failed recving; notification-only
+        # tasks never gate request correctness.
+        self._data_pulls: set[str] = set()
+        # Requests whose data pull raised. Reported through
+        # get_transfer_results() alongside finished_recving so the scheduler
+        # can fail/recompute them instead of silently using empty KV.
+        self._failed_pulls: set[str] = set()
 
         self.task_tracker = KVCacheTaskTracker()
 
@@ -654,6 +667,8 @@ class KVCacheRecvingThread(threading.Thread):
         request_id = req_meta["request_id"]
         with self.request_task_counts_lock:
             self.request_task_counts[request_id] += 1
+            if any(req_meta["local_block_ids"]):
+                self._data_pulls.add(request_id)
             if req_meta["all_task_done"]:
                 self.finished_request_markers.add(request_id)
 
@@ -673,6 +688,18 @@ class KVCacheRecvingThread(threading.Thread):
             self.finished_request_markers.discard(request_id)
             return has_finished_marker
 
+    def take_failed(self, done: set[str]) -> set[str]:
+        """Return and clear the failed data pulls within ``done``.
+
+        Failed ids are always a subset of the finished recving ids, matching
+        the ``KVConnectorTransferResults`` contract that a failed receive is
+        also reported as finished so the scheduler can settle the request.
+        """
+        with self.request_task_counts_lock:
+            failed = self._failed_pulls & done
+            self._failed_pulls.difference_update(failed)
+            return failed
+
     def _handle_request(self, req_meta: dict[str, Any]):
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
@@ -689,12 +716,25 @@ class KVCacheRecvingThread(threading.Thread):
                 self._transfer_kv_cache_all_groups(req_meta)
             logger.debug("Finished transferring KV cache for request %s.", remote_request_id)
         except Exception:
+            # The pull failed: report the request through failed_recving so the
+            # scheduler applies kv_load_failure_policy (recompute or fail)
+            # instead of treating the KV as loaded. Only data pulls are
+            # failures; notification-only tasks never carry KV.
+            with self.request_task_counts_lock:
+                if request_id in self._data_pulls:
+                    self._failed_pulls.add(request_id)
             logger.exception("Failed to transfer KV cache for request %s.", remote_request_id)
         finally:
             self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
             if self._mark_request_task_done(request_id, all_task_done):
-                if len(req_meta["local_block_ids"]) > 0:
-                    self.task_tracker.update_done_task_count(request_id)
+                with self.request_task_counts_lock:
+                    # Request ids are reused across preemptions, so a reused id
+                    # must not inherit data-pull status from its previous life.
+                    # _data_pulls is only used to classify failures; tracked
+                    # notification-only requests still complete the tracker
+                    # exactly as before.
+                    self._data_pulls.discard(request_id)
+                self.task_tracker.update_done_task_count(request_id)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
             self.request_queue.task_done()
@@ -1211,6 +1251,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
+        # Cold-start HBM fallback: with legacy_pull_mode=local_only the
+        # connector never routes remote prefill/decode, so no KV block is
+        # held for a remote pull and the late-pull hazard cannot arise.
+        # Requires the routing layer to supply the full prompt to a
+        # local-capable replica; not a runtime toggle.
+        self._local_only = (
+            vllm_config.kv_transfer_config.get_from_extra_config("legacy_pull_mode", "preserve") == "local_only"
+        )
 
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
@@ -1228,6 +1276,13 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
+        if self._local_only:
+            # The gateway supplies the original complete prompt to a
+            # local-capable replica. Clear the flags before any
+            # producer-specific prompt truncation or lookup.
+            if params := request.kv_transfer_params:
+                params["do_remote_prefill"] = params["do_remote_decode"] = False
+            return
         self.connector_scheduler.on_new_request(request)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
@@ -1264,6 +1319,23 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         """Get the finished recving and sending requests."""
         assert self.connector_worker is not None
         return self.connector_worker.get_finished()
+
+    def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+        """Report finished sends/recvs plus failed data pulls.
+
+        Failed pulls also appear in finished_recving so the scheduler can
+        settle the request and apply kv_load_failure_policy (recompute or
+        fail) instead of silently treating the KV as loaded.
+        """
+        assert self.connector_worker is not None
+        sending, recving = self.connector_worker.get_finished()
+        thread = self.connector_worker.kv_recv_thread
+        failed_recving = thread.take_failed(recving) if thread is not None else set()
+        return KVConnectorTransferResults(
+            finished_sending=sending,
+            finished_recving=recving,
+            failed_recving=failed_recving,
+        )
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

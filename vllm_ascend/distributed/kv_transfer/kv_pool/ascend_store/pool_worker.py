@@ -84,6 +84,12 @@ class KVPoolWorker:
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        # Mirrors the vLLM-side store_failure_policy switch (see
+        # vllm v1/kv_offload/base.py). "preserve" (default here, unlike the
+        # vLLM offloading side's hbm_only default) keeps fatal semantics
+        # because the Ascend store backend folds low-level exceptions into
+        # ambiguous results; only proven-terminal per-key failures degrade.
+        self._hbm_on_failure = extra_config.get("store_failure_policy", "preserve") == "hbm_only"
         self.vllm_config = vllm_config
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
         self.kv_cache_config = kv_cache_config
@@ -435,6 +441,9 @@ class KVPoolWorker:
                 self.enable_kv_events,
                 worker=self if self.tp_mismatch else None,
             )
+            # Propagate the failure policy before the thread starts
+            # consuming requests.
+            self.kv_send_thread.hbm_on_failure = self._hbm_on_failure
             self.kv_send_thread.start()
             ready_event_sending.wait()
         if self.load_async:
@@ -1774,6 +1783,9 @@ class KVPoolWorker:
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
+            thread = self.kv_send_thread
+            completed = thread.get_completed_events()
+            unavailable = self._hbm_on_failure and thread.save_disabled.is_set()
+            if completed or unavailable:
+                return AscendStoreKVConnectorWorkerMetadata(completed or {}, unavailable)
         return None

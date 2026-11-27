@@ -1,0 +1,198 @@
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright 2023 The vLLM team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+"""Unit tests for the ascend_store HBM-only degradation wiring.
+
+store_failure_policy=hbm_only degrades the AscendStore pool to HBM-only once
+the sending thread quiesces: the worker reports store_unavailable through
+AscendStoreKVConnectorWorkerMetadata, and the scheduler latches _degraded so
+lookups and saves stop touching the external store.
+"""
+
+import threading
+import unittest
+from unittest.mock import MagicMock
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendStoreKVConnectorWorkerMetadata,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+
+class TestStoreWorkerMetadata(unittest.TestCase):
+    """AscendStoreKVConnectorWorkerMetadata carries store_unavailability."""
+
+    def test_aggregate_merges_events_and_unavailability(self):
+        meta = AscendStoreKVConnectorWorkerMetadata({1: 2}, False)
+        other = AscendStoreKVConnectorWorkerMetadata({1: 1, 3: 1}, True)
+
+        merged = meta.aggregate(other)
+
+        self.assertEqual(merged.completed_events, {1: 3, 3: 1})
+        self.assertTrue(merged.store_unavailable)
+
+    def test_default_store_unavailable_is_false(self):
+        meta = AscendStoreKVConnectorWorkerMetadata({5: 1})
+
+        self.assertFalse(meta.store_unavailable)
+
+    def test_aggregate_keeps_false_when_both_available(self):
+        meta = AscendStoreKVConnectorWorkerMetadata({}, False)
+        other = AscendStoreKVConnectorWorkerMetadata({7: 2}, False)
+
+        merged = meta.aggregate(other)
+
+        self.assertEqual(merged.completed_events, {7: 2})
+        self.assertFalse(merged.store_unavailable)
+
+
+class TestKVPoolWorkerMetadata(unittest.TestCase):
+    """build_connector_worker_meta reports store_unavailable under hbm_only."""
+
+    def _make_sending_thread(self, completed: dict[int, int] | None, degraded: bool) -> KVCacheStoreSendingThread:
+        thread = object.__new__(KVCacheStoreSendingThread)
+        thread.completed_events = dict(completed or {})
+        thread.completed_events_lock = threading.Lock()
+        thread.save_disabled = threading.Event()
+        if degraded:
+            thread.save_disabled.set()
+        return thread
+
+    def _make_worker(self, hbm_on_failure: bool) -> KVPoolWorker:
+        worker = object.__new__(KVPoolWorker)
+        worker._hbm_on_failure = hbm_on_failure
+        return worker
+
+    def test_degraded_store_reports_unavailable_without_events(self):
+        worker = self._make_worker(hbm_on_failure=True)
+        worker.kv_send_thread = self._make_sending_thread(None, degraded=True)
+
+        meta = worker.build_connector_worker_meta()
+
+        self.assertIsInstance(meta, AscendStoreKVConnectorWorkerMetadata)
+        self.assertEqual(meta.completed_events, {})
+        self.assertTrue(meta.store_unavailable)
+
+    def test_healthy_store_reports_completed_events(self):
+        worker = self._make_worker(hbm_on_failure=True)
+        worker.kv_send_thread = self._make_sending_thread({9: 2}, degraded=False)
+
+        meta = worker.build_connector_worker_meta()
+
+        self.assertIsInstance(meta, AscendStoreKVConnectorWorkerMetadata)
+        self.assertEqual(meta.completed_events, {9: 2})
+        self.assertFalse(meta.store_unavailable)
+
+    def test_healthy_store_without_events_reports_none(self):
+        worker = self._make_worker(hbm_on_failure=True)
+        worker.kv_send_thread = self._make_sending_thread(None, degraded=False)
+
+        self.assertIsNone(worker.build_connector_worker_meta())
+
+    def test_preserve_mode_does_not_report_unavailability(self):
+        worker = self._make_worker(hbm_on_failure=False)
+        worker.kv_send_thread = self._make_sending_thread(None, degraded=True)
+
+        self.assertIsNone(worker.build_connector_worker_meta())
+
+
+class TestKVPoolSchedulerDegradation(unittest.TestCase):
+    """The scheduler latches _degraded and stops touching the store."""
+
+    def _make_scheduler(self, hbm_on_failure: bool, degraded: bool) -> KVPoolScheduler:
+        scheduler = object.__new__(KVPoolScheduler)
+        scheduler.load_specs = {}
+        scheduler._hbm_on_failure = hbm_on_failure
+        scheduler._degraded = degraded
+        scheduler.kv_role = "kv_both"
+        scheduler.consumer_is_to_load = True
+        scheduler.update_finished_recving = MagicMock()
+        scheduler._block_pool = None
+        return scheduler
+
+    def test_get_num_new_matched_tokens_returns_zero_when_degraded(self):
+        scheduler = self._make_scheduler(hbm_on_failure=True, degraded=True)
+        scheduler._lookup_external_hit_tokens = MagicMock(side_effect=AssertionError("must not be called"))
+        request = MagicMock()
+        request.request_id = "r1"
+
+        result = scheduler.get_num_new_matched_tokens(request, 0)
+
+        self.assertEqual(result, (0, False))
+
+    def test_get_num_new_matched_tokens_preserves_consumer_gate(self):
+        scheduler = self._make_scheduler(hbm_on_failure=True, degraded=False)
+        scheduler.kv_role = "kv_consumer"
+        scheduler.consumer_is_to_load = False
+        scheduler._lookup_external_hit_tokens = MagicMock(side_effect=AssertionError("must not be called"))
+        request = MagicMock()
+        request.request_id = "r2"
+
+        result = scheduler.get_num_new_matched_tokens(request, 0)
+
+        self.assertEqual(result, (0, False))
+
+    def test_update_connector_output_latches_degraded_on_store_unavailable(self):
+        scheduler = self._make_scheduler(hbm_on_failure=True, degraded=False)
+        connector_output = MagicMock()
+        connector_output.finished_recving = set()
+        connector_output.kv_connector_worker_meta = AscendStoreKVConnectorWorkerMetadata({}, True)
+
+        scheduler.update_connector_output(connector_output)
+
+        self.assertTrue(scheduler._degraded)
+        scheduler.update_finished_recving.assert_called_once_with(set())
+
+    def test_update_connector_output_does_not_latch_in_preserve_mode(self):
+        scheduler = self._make_scheduler(hbm_on_failure=False, degraded=False)
+        connector_output = MagicMock()
+        connector_output.finished_recving = set()
+        connector_output.kv_connector_worker_meta = AscendStoreKVConnectorWorkerMetadata({}, True)
+
+        scheduler.update_connector_output(connector_output)
+
+        self.assertFalse(scheduler._degraded)
+
+    def test_update_connector_output_ignores_foreign_metadata(self):
+        scheduler = self._make_scheduler(hbm_on_failure=True, degraded=False)
+        connector_output = MagicMock()
+        connector_output.finished_recving = set()
+        connector_output.kv_connector_worker_meta = MagicMock()
+
+        scheduler.update_connector_output(connector_output)
+
+        self.assertFalse(scheduler._degraded)
+        scheduler.update_finished_recving.assert_called_once_with(set())
+
+    def test_update_connector_output_latches_only_once(self):
+        scheduler = self._make_scheduler(hbm_on_failure=True, degraded=False)
+        connector_output = MagicMock()
+        connector_output.finished_recving = set()
+        connector_output.kv_connector_worker_meta = AscendStoreKVConnectorWorkerMetadata({}, True)
+        scheduler.update_connector_output(connector_output)
+        first = scheduler._degraded
+
+        connector_output.kv_connector_worker_meta = AscendStoreKVConnectorWorkerMetadata({2: 1}, True)
+        scheduler.update_connector_output(connector_output)
+
+        self.assertTrue(first)
+        self.assertTrue(scheduler._degraded)
+
+
+if __name__ == "__main__":
+    unittest.main()

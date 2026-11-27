@@ -576,6 +576,17 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if not self._sending_thread.is_alive():
             raise RuntimeError("Mooncake scheduler sending thread failed to start")
 
+    def on_new_request(self, request: "Request") -> None:
+        if self.kv_transfer_config.get_from_extra_config("legacy_pull_mode", "preserve") == "local_only":
+            # Cold-start HBM fallback: the gateway supplies the original
+            # complete prompt to a local-capable replica. Clear the flags
+            # before any producer-specific prompt truncation or lookup so no
+            # KV block is ever held for a remote pull.
+            if params := request.kv_transfer_params:
+                params["do_remote_prefill"] = params["do_remote_decode"] = False
+            return
+        super().on_new_request(request)
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """Return prompt tokens that will be loaded from a remote producer."""
         params = request.kv_transfer_params

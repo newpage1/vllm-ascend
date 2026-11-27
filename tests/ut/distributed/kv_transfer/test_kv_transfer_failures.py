@@ -20,6 +20,8 @@ This module tests the record_failed_blocks function which handles KV transfer
 failures by recording which blocks failed to load during the transfer process.
 """
 
+import queue
+import threading
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -30,7 +32,14 @@ if not hasattr(torch, "npu"):
     torch.npu = types.SimpleNamespace(Event=type("Event", (), {}))  # type: ignore[attr-defined]
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import record_failed_blocks
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KVCacheStoreBatch,
+    KVCacheStoreSendingThread,
+    QuiescedStoreError,
+    UnknownStoreOwnership,
+    record_failed_blocks,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
 
 
 class TestRecordFailedBlocks(unittest.TestCase):
@@ -234,6 +243,186 @@ class TestAscendStoreConnector(unittest.TestCase):
 
         self.assertEqual(result, {3, 7})
         connector.connector_worker.get_block_ids_with_load_errors.assert_called_once_with()
+
+
+class TestKVCacheStoreSendingThreadDegradation(unittest.TestCase):
+    """HBM-only degradation of the AscendStore sending thread.
+
+    Under ``store_failure_policy=hbm_only`` a QuiescedStoreError proves every
+    source read settled, so the thread degrades (save_disabled) instead of
+    killing EngineCore through raise_if_failed. An UnknownStoreOwnership keeps
+    the fatal semantics because the backend terminal state is unknown.
+    """
+
+    def _make_thread(self, hbm_on_failure: bool) -> KVCacheStoreSendingThread:
+        thread = object.__new__(KVCacheStoreSendingThread)
+        thread.m_store = MagicMock()
+        thread.ready_event = threading.Event()
+        thread.request_queue = queue.Queue()
+        thread._stopping = threading.Event()
+        thread._request_submit_lock = threading.Lock()
+        thread._fatal_error = None
+        thread.hbm_on_failure = hbm_on_failure
+        thread.save_disabled = threading.Event()
+        thread.done_task_lock = threading.Lock()
+        thread.finished_requests = set()
+        thread.stored_requests = {}
+        thread._next_local_store_job_id = -1
+        thread.completed_events_lock = threading.Lock()
+        thread.completed_events = {}
+        thread.enable_kv_event = False
+        thread._saved_offsets = {}
+        thread._retry_token_ids = {}
+        thread.tp_rank = 0
+        thread.name = "test-sending-thread"
+        thread.worker = None
+        return thread
+
+    def test_quiesced_store_error_does_not_raise_if_failed(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        thread._fatal_error = QuiescedStoreError("put failed keys")
+
+        thread.raise_if_failed()
+
+    def test_no_fatal_error_does_not_raise_if_failed(self):
+        thread = self._make_thread(hbm_on_failure=True)
+
+        thread.raise_if_failed()
+
+    def test_unknown_store_ownership_still_raises(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        thread._fatal_error = UnknownStoreOwnership("put raised")
+
+        with self.assertRaises(RuntimeError):
+            thread.raise_if_failed()
+
+    def test_preserve_mode_still_raises_on_quiesced(self):
+        thread = self._make_thread(hbm_on_failure=False)
+        thread._fatal_error = QuiescedStoreError("put failed keys")
+
+        with self.assertRaises(RuntimeError):
+            thread.raise_if_failed()
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
+    def test_run_quiesced_drains_queue_and_completes_batch_fence(self, mock_logger: MagicMock):
+        thread = self._make_thread(hbm_on_failure=True)
+        request = ReqMeta(req_id="r1", event_id=7)
+        thread.add_stored_request(request)
+        batch = KVCacheStoreBatch()
+        thread.request_queue.put(request)
+        thread.request_queue.put(batch)
+        thread.request_queue.put(None)
+        error = QuiescedStoreError("put failed keys")
+        thread._handle_request = MagicMock(side_effect=error)
+
+        thread.run()
+
+        self.assertTrue(batch.done.is_set())
+        self.assertEqual(thread.finished_requests, {"r1"})
+        self.assertEqual(thread.stored_requests, {})
+        self.assertEqual(thread.completed_events, {7: 1})
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+        self.assertIs(thread._fatal_error, error)
+        thread.raise_if_failed()
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
+    def test_run_unknown_ownership_leaves_queue_undrained(self, mock_logger: MagicMock):
+        thread = self._make_thread(hbm_on_failure=True)
+        request = ReqMeta(req_id="r1", event_id=7)
+        thread.add_stored_request(request)
+        batch = KVCacheStoreBatch()
+        thread.request_queue.put(request)
+        thread.request_queue.put(batch)
+        thread._handle_request = MagicMock(side_effect=UnknownStoreOwnership("put raised"))
+
+        thread.run()
+
+        # Fail-closed: the store job stays registered so released-block
+        # fences never publish a reuse, and the engine keeps the fatal error.
+        self.assertFalse(batch.done.is_set())
+        self.assertEqual(thread.stored_requests, {"r1": {request.store_job_id}})
+        self.assertNotEqual(thread.request_queue.unfinished_tasks, 0)
+        with self.assertRaises(RuntimeError):
+            thread.raise_if_failed()
+
+    def test_add_save_batch_rejects_after_save_disabled(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        thread.save_disabled.set()
+        request = ReqMeta(req_id="r2", event_id=5)
+
+        save_batch = thread.add_save_batch([request])
+
+        self.assertTrue(save_batch.done.is_set())
+        self.assertEqual(thread.request_queue.qsize(), 0)
+        self.assertEqual(thread.stored_requests, {})
+        self.assertEqual(thread.completed_events, {5: 1})
+
+    def test_add_save_batch_accepts_when_healthy(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        request = ReqMeta(req_id="r3")
+
+        save_batch = thread.add_save_batch([request])
+
+        self.assertFalse(save_batch.done.is_set())
+        self.assertEqual(thread.request_queue.qsize(), 2)
+        self.assertEqual(thread.stored_requests, {"r3": {request.store_job_id}})
+        self.assertEqual(thread.completed_events, {})
+
+    def test_handle_request_skips_store_after_save_disabled(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        thread.save_disabled.set()
+        request = ReqMeta(req_id="r4")
+        thread.add_stored_request(request)
+        thread._handle_stored_request = MagicMock()
+
+        thread._handle_request(request)
+
+        thread._handle_stored_request.assert_not_called()
+        # The job is still released: the scheduler pin must not leak when the
+        # save path is degraded.
+        self.assertEqual(thread.stored_requests, {})
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+
+    def test_handle_request_soft_failure_disables_save(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        request = ReqMeta(req_id="r5")
+        thread.add_stored_request(request)
+        thread._handle_stored_request = MagicMock(return_value=False)
+
+        thread._handle_request(request)
+
+        self.assertTrue(thread.save_disabled.is_set())
+        self.assertEqual(thread.stored_requests, {})
+        self.assertEqual(thread.finished_requests, {"r5"})
+
+    def test_handle_request_quiesced_error_propagates_after_disabling_save(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        request = ReqMeta(req_id="r6")
+        thread.add_stored_request(request)
+        thread._handle_stored_request = MagicMock(
+            side_effect=QuiescedStoreError("KV store PUT returned failed keys for r6")
+        )
+
+        with self.assertRaises(QuiescedStoreError):
+            thread._handle_request(request)
+
+        self.assertTrue(thread.save_disabled.is_set())
+        # A settled backend failure must still release the tracked job.
+        self.assertEqual(thread.stored_requests, {})
+        self.assertEqual(thread.finished_requests, {"r6"})
+
+    def test_handle_request_unknown_ownership_keeps_job_registered(self):
+        thread = self._make_thread(hbm_on_failure=True)
+        request = ReqMeta(req_id="r7")
+        thread.add_stored_request(request)
+        thread._handle_stored_request = MagicMock(side_effect=UnknownStoreOwnership("put raised"))
+
+        with self.assertRaises(UnknownStoreOwnership):
+            thread._handle_request(request)
+
+        # The job stays registered: the released-block fence must keep
+        # waiting so the possibly-live DMA never reads a reused block.
+        self.assertEqual(thread.stored_requests, {"r7": {request.store_job_id}})
 
 
 if __name__ == "__main__":

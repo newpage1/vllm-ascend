@@ -331,10 +331,18 @@ class KVTransferThread(threading.Thread):
             except Exception as e:
                 with self._request_submit_lock:
                     self._fatal_error = e
+                    if isinstance(e, UnknownStoreOwnership):
+                        logger.exception("Unfenced KV store operation. Isolate this worker")
+                        return
                     try:
                         self._handle_request_exception(request_data)
-                    except Exception:
+                    except Exception as cleanup_error:
+                        self._fatal_error = RuntimeError("KV transfer queue cleanup failed")
+                        self._fatal_error.__cause__ = cleanup_error
                         logger.exception("Failed to clean up KV transfer request after an unexpected dispatch error")
+                if isinstance(e, QuiescedStoreError) and self._fatal_error is e:
+                    logger.warning("KV store dispatcher drained; failed saves disabled")
+                    return
                 logger.error(
                     "Error in KVCacheTransferThread(%s). type=%s, error=%s. Check thread state and request processing.",
                     self.name,
@@ -441,6 +449,14 @@ class KVTransferThread(threading.Thread):
             return self.token_database.decode_adaptor_prefill_pp(keys, addrs, sizes)
 
 
+class UnknownStoreOwnership(RuntimeError):
+    """A write may still access source blocks. Do not publish a release."""
+
+
+class QuiescedStoreError(RuntimeError):
+    """Only raise after a synchronous store has rejected/settled all source reads."""
+
+
 class KVCacheStoreBatch:
     """FIFO fence for a batch of asynchronous KV store requests."""
 
@@ -478,6 +494,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
         self.pcp_size = pcp_size
         self.put_step = put_step
         self.kv_role = kv_role
+        # Set by the pool worker from extra_config store_failure_policy
+        # ("preserve" keeps the fatal-on-failure behavior; "hbm_only" degrades
+        # to HBM-only when a QuiescedStoreError proves all source reads
+        # settled). Defaults to False: the base fatal semantics.
+        self.hbm_on_failure = False
         # Request ids can be reused after preemption, so track each queued
         # store generation independently.
         self.stored_requests: dict[str, set[int]] = {}
@@ -546,6 +567,18 @@ class KVCacheStoreSendingThread(KVTransferThread):
             self.finished_requests.discard(req_meta.req_id)
             self.stored_requests.setdefault(req_meta.req_id, set()).add(req_meta.store_job_id)
 
+    def raise_if_failed(self) -> None:
+        # run() sets _fatal_error before it drains the queue; serialize with
+        # drain so the fence in wait_for_requests_saved never observes a torn
+        # state. A QuiescedStoreError under hbm_on_failure proves all source
+        # reads settled, so the fence must complete instead of killing the
+        # engine: add_save_batch/_handle_request reject subsequent saves and
+        # the pool scheduler latches store_unavailable (HBM-only).
+        with self._request_submit_lock:
+            if self.hbm_on_failure and isinstance(self._fatal_error, QuiescedStoreError):
+                return
+            super().raise_if_failed()
+
     def add_save_batch(self, requests: list[ReqMeta]) -> KVCacheStoreBatch:
         """Queue requests followed by a fence that completes after the batch."""
         save_batch = KVCacheStoreBatch()
@@ -556,8 +589,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self._stopping.is_set():
                 save_batch.done.set()
                 return save_batch
-            if self._fatal_error is not None:
-                logger.error("Reject KV save batch to failed thread %s: %s", self.name, self._fatal_error)
+            if self._fatal_error is not None or (self.hbm_on_failure and self.save_disabled.is_set()):
+                logger.debug("Reject KV save batch to unavailable thread %s", self.name)
                 # No source KV is read, but completion must release Scheduler pins.
                 # Reject without registering jobs, advancing offsets, or emitting BlockStored.
                 with self.completed_events_lock:
@@ -761,9 +794,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
         req_id = req_meta.req_id
         tracked_request = False
+        # True unless the failure leaves a put potentially still reading the
+        # source blocks (UnknownStoreOwnership): then the job must stay
+        # registered so released-block fences never publish a reuse.
+        release_safe = True
         try:
             tracked_request = self.is_live_store_job(req_meta)
-            if not tracked_request:
+            if not tracked_request or (self.hbm_on_failure and self.save_disabled.is_set()):
                 return
             # Only explicit success may advance the saved offset; failures return False.
             succeeded = self._handle_stored_request(req_meta)
@@ -771,17 +808,29 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 self.record_saved_offset(req_meta, req_meta.token_len_chunk)
                 self._clear_retry_token_ids(req_meta)
             else:
-                self._remember_retry_token_ids(req_meta)
+                if self.hbm_on_failure:
+                    # Soft failure with a settled backend: stop saving instead
+                    # of retrying; the pool scheduler latches HBM-only.
+                    self.save_disabled.set()
+                else:
+                    self._remember_retry_token_ids(req_meta)
+        except UnknownStoreOwnership:
+            release_safe = False
+            raise
+        except QuiescedStoreError:
+            self.save_disabled.set()
+            raise
         except Exception:
             self._remember_retry_token_ids(req_meta)
             logger.exception("Failed to store KV cache for request %s", req_id)
         finally:
-            remaining = self.finish_store_job(req_meta) if tracked_request else None
-            if tracked_request and remaining == 0:
-                self.set_finished_request(req_id)
-            if req_meta.event_id is not None:
-                with self.completed_events_lock:
-                    self.completed_events[req_meta.event_id] = 1
+            if release_safe:
+                remaining = self.finish_store_job(req_meta) if tracked_request else None
+                if tracked_request and remaining == 0:
+                    self.set_finished_request(req_id)
+                if req_meta.event_id is not None:
+                    with self.completed_events_lock:
+                        self.completed_events[req_meta.event_id] = 1
             self.request_queue.task_done()
 
     def _handle_stored_request(self, req_meta: ReqMeta) -> bool:
@@ -973,9 +1022,23 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 return False
             if current_event is not None:
                 current_event.synchronize()
-            put_result = self.m_store.put(keys, addrs, sizes)
+            try:
+                put_result = self.m_store.put(keys, addrs, sizes)
+            except Exception as exc:
+                # A raised put leaves per-key terminal state unknowable: the
+                # backend may retry internally. Only classify as quiesced
+                # when the backend itself reports terminal per-key results.
+                if self.hbm_on_failure:
+                    raise UnknownStoreOwnership(req_id) from exc
+                raise
+            if self.hbm_on_failure and not isinstance(put_result, list) and put_result is not True:
+                raise UnknownStoreOwnership(req_id)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
+                    if self.hbm_on_failure:
+                        # Result count mismatch: per-key terminal state is
+                        # unknowable, so do not publish the release.
+                        raise UnknownStoreOwnership(req_id)
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
                     return False
                 if not all(put_result):
@@ -991,7 +1054,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         all(put_result[start : start + physical_keys_per_logical])
                         for start in range(0, len(put_result), physical_keys_per_logical)
                     ]
-                    if self.enable_kv_event and len(stored_events) == len(logical_success):
+                    if not self.hbm_on_failure and self.enable_kv_event and len(stored_events) == len(logical_success):
                         self.update_kv_event(
                             [
                                 event
@@ -999,6 +1062,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
                                 if succeeded
                             ]
                         )
+                    if self.hbm_on_failure:
+                        # Each native per-key status must be terminal for this backend.
+                        raise QuiescedStoreError(f"KV store PUT returned failed keys for {req_id}")
                     logger.error("KV store backend partially failed to put request %s", req_id)
                     return False
             elif put_result is False:

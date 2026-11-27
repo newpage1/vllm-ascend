@@ -63,6 +63,15 @@ class KVPoolScheduler:
         self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        policy = extra_config.get("store_failure_policy", "preserve")
+        if policy not in ("preserve", "hbm_only"):
+            raise ValueError("store_failure_policy must be preserve or hbm_only")
+        # Mirrors the vLLM-side switch name. Defaults to "preserve" here
+        # (unlike the vLLM offloading side's env-enabled hbm_only default)
+        # because the Ascend store backend cannot prove per-key terminal
+        # state for folded failures; hbm_only must be an explicit opt-in.
+        self._hbm_on_failure = policy == "hbm_only"
+        self._degraded = False
         backend_name = str(extra_config.get("backend", "mooncake"))
         self.backend_name = backend_name.lower()
         self.layerwise_offload = False
@@ -152,6 +161,11 @@ class KVPoolScheduler:
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
+        if self._hbm_on_failure and (self.use_layerwise or self.tp_mismatch or not self.load_async):
+            # The degrade path relies on the sending thread's quiesced/unknown
+            # ownership split and on async loads; unsupported shapes keep the
+            # fatal semantics instead of a half-implemented fallback.
+            raise ValueError("HBM fallback currently requires non-layerwise async loads and matched TP")
 
         if self.use_layerwise:
             self._init_layerwise_runtime(vllm_config, kv_cache_config)
@@ -275,6 +289,17 @@ class KVPoolScheduler:
         )
         query_keys = [key for block_keys in query_keys_by_block for key in block_keys]
         exists_states = self.store_scheduler.batch_is_exist(query_keys)
+        if self._hbm_on_failure and (
+            exists_states is None
+            or len(exists_states) != len(query_keys)
+            or any(state not in (0, 1) for state in exists_states)
+        ):
+            # Malformed lookup results under hbm_only mean the backend state
+            # is unknowable: degrade to HBM-only instead of failing requests
+            # or trusting ambiguous hits.
+            self._degraded = True
+            logger.warning("KV pool lookup returned invalid states. Switching to HBM-only")
+            return 0
         if len(exists_states) != len(query_keys):
             raise RuntimeError(
                 "KV pool exists check returned unexpected number of "
@@ -354,7 +379,7 @@ class KVPoolScheduler:
         # A waiting request can be looked up again before it is admitted.
         # Never retain a load plan from an earlier hit across a miss/early return.
         self.load_specs.pop(request.request_id, None)
-        if self.kv_role == "kv_consumer" and not self.consumer_is_to_load:
+        if self._degraded or (self.kv_role == "kv_consumer" and not self.consumer_is_to_load):
             return 0, False
 
         num_external_hit_tokens = self._lookup_external_hit_tokens(request, num_computed_tokens)
@@ -684,7 +709,7 @@ class KVPoolScheduler:
         # save_decode_cache is intentionally narrower than
         # consumer_is_to_put: a consumer keeps skipping prefill writes and is
         # allowed to publish only once it reaches decode.
-        skip_save = force_skip_save and not (is_decoding and self.save_decode_cache)
+        skip_save = self._degraded or (force_skip_save and not (is_decoding and self.save_decode_cache))
         return self._build_req_meta(
             request_tracker,
             request.block_hashes,
@@ -740,7 +765,7 @@ class KVPoolScheduler:
         except the `kv_connector_metadata` field.
         Also, calling this function will reset the state of the connector.
         """
-        force_skip_save = self.kv_role == "kv_consumer" and not self.consumer_is_to_put
+        force_skip_save = self._degraded or (self.kv_role == "kv_consumer" and not self.consumer_is_to_put)
 
         for finished_req_id in scheduler_output.finished_req_ids:
             self._request_trackers.pop(finished_req_id, None)
@@ -867,7 +892,14 @@ class KVPoolScheduler:
         self.update_finished_recving(connector_output.finished_recving)
 
         meta = connector_output.kv_connector_worker_meta
-        if not isinstance(meta, AscendStoreKVConnectorWorkerMetadata) or self._block_pool is None:
+        if not isinstance(meta, AscendStoreKVConnectorWorkerMetadata):
+            return
+        if self._hbm_on_failure and meta.store_unavailable and not self._degraded:
+            # The worker's save path degraded (quiesced store failure);
+            # stop saving and keep serving from HBM.
+            self._degraded = True
+            logger.warning("KV pool PUT failed. Switching to HBM-only")
+        if self._block_pool is None:
             return
 
         for event_id, count in meta.completed_events.items():

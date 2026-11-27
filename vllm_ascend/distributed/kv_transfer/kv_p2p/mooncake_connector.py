@@ -1634,6 +1634,14 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
+        # Cold-start HBM fallback: with legacy_pull_mode=local_only the
+        # connector never routes remote prefill/decode, so no KV block is
+        # held for a remote pull and the late-pull hazard cannot arise.
+        # Requires the routing layer to supply the full prompt to a
+        # local-capable replica; not a runtime toggle.
+        self._local_only = (
+            vllm_config.kv_transfer_config.get_from_extra_config("legacy_pull_mode", "preserve") == "local_only"
+        )
 
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
@@ -1651,6 +1659,13 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
+        if self._local_only:
+            # The gateway supplies the original complete prompt to a
+            # local-capable replica. Clear the flags before any
+            # producer-specific prompt truncation or lookup.
+            if params := request.kv_transfer_params:
+                params["do_remote_prefill"] = params["do_remote_decode"] = False
+            return
         self.connector_scheduler.on_new_request(request)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
