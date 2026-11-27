@@ -166,29 +166,79 @@ class TestResolveStoreFailurePolicy(unittest.TestCase):
         with patch.dict(os.environ, {_ENV_VAR: "maybe"}), self.assertRaisesRegex(ValueError, _ENV_VAR):
             resolve_store_failure_policy({}, **_SUPPORTED_MODE)
 
+    def test_blank_process_env_value_is_treated_as_unset(self):
+        # ``export VAR=$(...)`` is a common way to end up with an empty value;
+        # it must fall back silently instead of stopping the connector.
+        self._del_env()
+        for value in ("", "   "):
+            with patch.dict(os.environ, {_ENV_VAR: value}):
+                self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+        # The fallback also honours the value registered in vllm.envs.
+        self._set_env(False)
+        for value in ("", "   "):
+            with patch.dict(os.environ, {_ENV_VAR: value}):
+                self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.logger")
     def test_resolution_logs_effective_policy_and_source(self, mocked_logger: MagicMock):
         self._del_env()
         self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
         mocked_logger.info.assert_called_with(
-            "store_failure_policy=%s (source=%s)",
+            "store_failure_policy=%s (source=%s%s)",
             "hbm_only",
             "default",
+            "",
         )
 
         self.assertFalse(resolve_store_failure_policy({"store_failure_policy": "preserve"}, **_SUPPORTED_MODE))
         mocked_logger.info.assert_called_with(
-            "store_failure_policy=%s (source=%s)",
+            "store_failure_policy=%s (source=%s%s)",
             "preserve",
             "extra_config",
+            "",
         )
 
         with patch.dict(os.environ, {_ENV_VAR: "0"}):
             self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
         mocked_logger.info.assert_called_with(
-            "store_failure_policy=%s (source=%s)",
+            "store_failure_policy=%s (source=%s%s)",
             "preserve",
             "env",
+            "",
+        )
+
+        # vllm.envs and the process environment are different sources: only
+        # patched vLLM builds register the variable in the env module.
+        self._set_env(False)
+        self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+        mocked_logger.info.assert_called_with(
+            "store_failure_policy=%s (source=%s%s)",
+            "preserve",
+            "vllm_envs",
+            "",
+        )
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.logger")
+    def test_resolution_logs_fallback_reason_when_hbm_only_is_downgraded(self, mocked_logger: MagicMock):
+        # With env=1 the request is hbm_only, but tp_mismatch downgrades it;
+        # the INFO line must state the effective policy and why it changed.
+        self._del_env()
+        with patch.dict(os.environ, {_ENV_VAR: "1"}):
+            self.assertFalse(resolve_store_failure_policy({}, use_layerwise=False, tp_mismatch=True))
+        mocked_logger.info.assert_called_with(
+            "store_failure_policy=%s (source=%s%s)",
+            "preserve",
+            "env",
+            ", fell back from hbm_only: tp_mismatch",
+        )
+
+        with patch.dict(os.environ, {_ENV_VAR: "1"}):
+            self.assertFalse(resolve_store_failure_policy({}, use_layerwise=True, tp_mismatch=True))
+        mocked_logger.info.assert_called_with(
+            "store_failure_policy=%s (source=%s%s)",
+            "preserve",
+            "env",
+            ", fell back from hbm_only: layerwise+tp_mismatch",
         )
 
 

@@ -66,9 +66,11 @@ def _store_failure_policy_from_process_env() -> tuple[str, str] | None:
     first so the rollback switch keeps working on vLLM builds that never
     registered ``VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE``; ``vllm.envs`` is only a
     fallback for builds that expose the value through the env module alone.
+    An empty or whitespace-only value (``export VAR=$(...)`` is a common way
+    to end up with one) counts as unset, so it cannot block startup.
     """
     raw = os.environ.get(_GRACEFUL_DEGRADE_ENV_VAR)
-    if raw is not None:
+    if raw is not None and raw.strip():
         normalized = raw.strip().lower()
         if normalized in _ENV_FALSE_VALUES:
             return "preserve", "env"
@@ -80,7 +82,7 @@ def _store_failure_policy_from_process_env() -> tuple[str, str] | None:
             "(0 and false keep the legacy preserve semantics)"
         )
     if not getattr(envs, _GRACEFUL_DEGRADE_ENV_VAR, True):
-        return "preserve", "env"
+        return "preserve", "vllm_envs"
     return None
 
 
@@ -119,6 +121,10 @@ def resolve_store_failure_policy(
     Layerwise and TP-mismatch modes do not implement the store fallback yet, so
     they keep the fatal semantics with a loud warning unless the policy was set
     explicitly, in which case startup fails fast instead of silently degrading.
+    The startup INFO reports the policy that actually takes effect together
+    with its source (``extra_config``, ``env``, ``vllm_envs`` or ``default``)
+    and, when a requested ``hbm_only`` is downgraded, the reason for the
+    fallback, so the log line is the single source of truth for operators.
     """
     if "store_failure_policy" in extra_config:
         policy, source = extra_config["store_failure_policy"], "extra_config"
@@ -128,9 +134,12 @@ def resolve_store_failure_policy(
     if policy not in ("preserve", "hbm_only"):
         raise ValueError("store_failure_policy must be preserve or hbm_only")
     hbm_on_failure = policy == "hbm_only"
+    fallback = ""
     if hbm_on_failure and (use_layerwise or tp_mismatch):
         if source == "extra_config":
             raise ValueError("store_failure_policy=hbm_only requires non-layerwise loads and matched TP")
+        reasons = [name for name, active in (("layerwise", use_layerwise), ("tp_mismatch", tp_mismatch)) if active]
+        fallback = f", fell back from hbm_only: {'+'.join(reasons)}"
         logger.warning(
             "store_failure_policy defaults to hbm_only, but layerwise or "
             "TP-mismatch modes do not implement the HBM fallback; keeping "
@@ -139,9 +148,10 @@ def resolve_store_failure_policy(
         )
         hbm_on_failure = False
     logger.info(
-        "store_failure_policy=%s (source=%s)",
+        "store_failure_policy=%s (source=%s%s)",
         "hbm_only" if hbm_on_failure else "preserve",
         source,
+        fallback,
     )
     return hbm_on_failure
 
