@@ -52,6 +52,52 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
+def resolve_store_failure_policy(
+    extra_config: dict,
+    *,
+    use_layerwise: bool,
+    tp_mismatch: bool,
+    load_async: bool,
+) -> bool:
+    """Resolve the store_failure_policy switch shared with the vLLM side.
+
+    Precedence: explicit ``kv_connector_extra_config["store_failure_policy"]``
+    > ``VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE`` (1 -> ``hbm_only``, 0 ->
+    ``preserve``) > default ``hbm_only``. The hbm_only default is a user
+    decision (reliability over upstream consistency); setting the env to 0
+    or the extra config to ``preserve`` restores the legacy fatal
+    semantics. The env is read through ``vllm.envs`` with an hbm_only
+    fallback so this code also runs against an unpatched vLLM that does not
+    register the variable; on such a vLLM only the explicit extra config
+    can select ``preserve``.
+
+    Modes that do not implement the HBM fallback (layerwise, TP mismatch,
+    sync loads) keep the fatal semantics with a loud warning unless the
+    policy was set explicitly, in which case startup fails fast instead of
+    silently degrading.
+    """
+    policy = extra_config.get(
+        "store_failure_policy",
+        "hbm_only" if getattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE", True) else "preserve",
+    )
+    if policy not in ("preserve", "hbm_only"):
+        raise ValueError("store_failure_policy must be preserve or hbm_only")
+    hbm_on_failure = policy == "hbm_only"
+    if hbm_on_failure and (use_layerwise or tp_mismatch or not load_async):
+        if "store_failure_policy" in extra_config:
+            raise ValueError(
+                "store_failure_policy=hbm_only requires non-layerwise async loads and matched TP"
+            )
+        logger.warning(
+            "store_failure_policy defaults to hbm_only, but layerwise, "
+            "TP-mismatch or sync-load modes do not implement the HBM "
+            "fallback; keeping preserve semantics for this instance "
+            "(set store_failure_policy explicitly to silence this)"
+        )
+        hbm_on_failure = False
+    return hbm_on_failure
+
+
 class KVPoolScheduler:
     def __init__(
         self,
@@ -63,14 +109,6 @@ class KVPoolScheduler:
         self.use_layerwise = use_layerwise
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        policy = extra_config.get("store_failure_policy", "preserve")
-        if policy not in ("preserve", "hbm_only"):
-            raise ValueError("store_failure_policy must be preserve or hbm_only")
-        # Mirrors the vLLM-side switch name. Defaults to "preserve" here
-        # (unlike the vLLM offloading side's env-enabled hbm_only default)
-        # because the Ascend store backend cannot prove per-key terminal
-        # state for folded failures; hbm_only must be an explicit opt-in.
-        self._hbm_on_failure = policy == "hbm_only"
         self._degraded = False
         backend_name = str(extra_config.get("backend", "mooncake"))
         self.backend_name = backend_name.lower()
@@ -161,11 +199,14 @@ class KVPoolScheduler:
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
-        if self._hbm_on_failure and (self.use_layerwise or self.tp_mismatch or not self.load_async):
-            # The degrade path relies on the sending thread's quiesced/unknown
-            # ownership split and on async loads; unsupported shapes keep the
-            # fatal semantics instead of a half-implemented fallback.
-            raise ValueError("HBM fallback currently requires non-layerwise async loads and matched TP")
+        # Same switch name and derivation as the vLLM side (see
+        # resolve_store_failure_policy above).
+        self._hbm_on_failure = resolve_store_failure_policy(
+            extra_config,
+            use_layerwise=self.use_layerwise,
+            tp_mismatch=self.tp_mismatch,
+            load_async=self.load_async,
+        )
 
         if self.use_layerwise:
             self._init_layerwise_runtime(vllm_config, kv_cache_config)

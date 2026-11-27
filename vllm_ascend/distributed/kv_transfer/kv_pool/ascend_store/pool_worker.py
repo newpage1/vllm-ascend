@@ -66,6 +66,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import (
+    resolve_store_failure_policy,
+)
 from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
@@ -84,12 +87,6 @@ class KVPoolWorker:
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        # Mirrors the vLLM-side store_failure_policy switch (see
-        # vllm v1/kv_offload/base.py). "preserve" (default here, unlike the
-        # vLLM offloading side's hbm_only default) keeps fatal semantics
-        # because the Ascend store backend folds low-level exceptions into
-        # ambiguous results; only proven-terminal per-key failures degrade.
-        self._hbm_on_failure = extra_config.get("store_failure_policy", "preserve") == "hbm_only"
         self.vllm_config = vllm_config
         self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
         self.kv_cache_config = kv_cache_config
@@ -106,6 +103,15 @@ class KVPoolWorker:
         self._init_parallelism_info(model_config, parallel_config)
         self._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self._init_key_head_config(model_config, parallel_config)
+        # Resolved after the config init so tp_mismatch/load_async are known,
+        # with the same helper as the scheduler side so both ends of the
+        # worker metadata agree on the failure policy.
+        self._hbm_on_failure = resolve_store_failure_policy(
+            extra_config,
+            use_layerwise=self.use_layerwise,
+            tp_mismatch=self.tp_mismatch,
+            load_async=self.load_async,
+        )
         self._init_metadata(model_config, vllm_config, extra_config)
         self._init_backend(parallel_config, extra_config)
         self._init_kv_events(vllm_config)

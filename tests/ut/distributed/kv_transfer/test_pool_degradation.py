@@ -26,12 +26,92 @@ import threading
 import unittest
 from unittest.mock import MagicMock
 
+import vllm.envs as envs
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import (
+    KVPoolScheduler,
+    resolve_store_failure_policy,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+_SUPPORTED_MODE = {"use_layerwise": False, "tp_mismatch": False, "load_async": True}
+
+
+class TestResolveStoreFailurePolicy(unittest.TestCase):
+    """The policy derivation must match the vLLM-side precedence."""
+
+    def setUp(self):
+        self._had_env_attr = hasattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE")
+        if self._had_env_attr:
+            self._env_attr = envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE
+
+    def tearDown(self):
+        if self._had_env_attr:
+            envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE = self._env_attr
+        elif hasattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE"):
+            del envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE
+
+    def _set_env(self, value):
+        envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE = value
+
+    def _del_env(self):
+        if hasattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE"):
+            del envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE
+
+    def test_explicit_extra_config_overrides_env(self):
+        self._set_env(False)
+        self.assertTrue(
+            resolve_store_failure_policy({"store_failure_policy": "hbm_only"}, **_SUPPORTED_MODE)
+        )
+        self._set_env(True)
+        self.assertFalse(
+            resolve_store_failure_policy({"store_failure_policy": "preserve"}, **_SUPPORTED_MODE)
+        )
+
+    def test_env_zero_selects_preserve(self):
+        self._set_env(False)
+        self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_env_one_and_unregistered_env_select_hbm_only(self):
+        self._set_env(True)
+        self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+        # An unpatched vLLM does not register the variable; the getattr
+        # fallback must keep the hbm_only default instead of crashing.
+        self._del_env()
+        self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_invalid_policy_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "store_failure_policy"):
+            resolve_store_failure_policy({"store_failure_policy": "bogus"}, **_SUPPORTED_MODE)
+
+    def test_explicit_hbm_only_in_unsupported_mode_fails_fast(self):
+        with self.assertRaisesRegex(ValueError, "non-layerwise"):
+            resolve_store_failure_policy(
+                {"store_failure_policy": "hbm_only"},
+                use_layerwise=True,
+                tp_mismatch=False,
+                load_async=True,
+            )
+        with self.assertRaisesRegex(ValueError, "matched TP"):
+            resolve_store_failure_policy(
+                {"store_failure_policy": "hbm_only"},
+                use_layerwise=False,
+                tp_mismatch=True,
+                load_async=True,
+            )
+
+    def test_defaulted_hbm_only_in_unsupported_mode_keeps_preserve(self):
+        self._set_env(True)
+        for flags in (
+            {"use_layerwise": True, "tp_mismatch": False, "load_async": True},
+            {"use_layerwise": False, "tp_mismatch": True, "load_async": True},
+            {"use_layerwise": False, "tp_mismatch": False, "load_async": False},
+        ):
+            self.assertFalse(resolve_store_failure_policy({}, **flags))
 
 
 class TestStoreWorkerMetadata(unittest.TestCase):
