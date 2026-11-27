@@ -22,6 +22,7 @@ AscendStoreKVConnectorWorkerMetadata, and the scheduler latches _degraded so
 lookups and saves stop touching the external store.
 """
 
+import os
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
@@ -44,6 +45,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import
 # Ascend ships load_async=False (sync loads). The store fallback does not
 # depend on how loads are issued, so the default shape is a supported mode.
 _SUPPORTED_MODE = {"use_layerwise": False, "tp_mismatch": False}
+# Rollback switch read from the process environment (vLLM 0.32 images do not
+# register it in vllm.envs, so the resolver must not depend on that module).
+_ENV_VAR = "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE"
 
 
 class TestResolveStoreFailurePolicy(unittest.TestCase):
@@ -53,12 +57,18 @@ class TestResolveStoreFailurePolicy(unittest.TestCase):
         self._had_env_attr = hasattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE")
         if self._had_env_attr:
             self._env_attr = envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE
+        # Keep the process environment deterministic regardless of the caller.
+        self._process_env = os.environ.pop(_ENV_VAR, None)
 
     def tearDown(self):
         if self._had_env_attr:
             envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE = self._env_attr
         elif hasattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE"):
             del envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE
+        if self._process_env is not None:
+            os.environ[_ENV_VAR] = self._process_env
+        else:
+            os.environ.pop(_ENV_VAR, None)
 
     def _set_env(self, value):
         envs.VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE = value
@@ -80,8 +90,8 @@ class TestResolveStoreFailurePolicy(unittest.TestCase):
     def test_env_one_and_unregistered_env_select_hbm_only(self):
         self._set_env(True)
         self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
-        # An unpatched vLLM does not register the variable; the getattr
-        # fallback must keep the hbm_only default instead of crashing.
+        # An unpatched vLLM does not register the variable; the built-in
+        # hbm_only default must be kept instead of crashing.
         self._del_env()
         self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
 
@@ -119,6 +129,67 @@ class TestResolveStoreFailurePolicy(unittest.TestCase):
             {"use_layerwise": False, "tp_mismatch": True},
         ):
             self.assertFalse(resolve_store_failure_policy({}, **flags))
+
+    def test_process_env_zero_selects_preserve_without_vllm_registration(self):
+        # vLLM 0.32 (the release shipped in Ascend images) never registers the
+        # variable, so the rollback switch must be honoured straight from the
+        # process environment.
+        self._del_env()
+        with patch.dict(os.environ, {_ENV_VAR: "0"}):
+            self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_process_env_false_selects_preserve(self):
+        self._del_env()
+        for value in ("false", "FALSE", " 0 "):
+            with patch.dict(os.environ, {_ENV_VAR: value}):
+                self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_process_env_one_selects_hbm_only_without_vllm_registration(self):
+        self._del_env()
+        with patch.dict(os.environ, {_ENV_VAR: "1"}):
+            self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_process_env_true_selects_hbm_only(self):
+        self._del_env()
+        with patch.dict(os.environ, {_ENV_VAR: "true"}):
+            self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_process_env_takes_precedence_over_vllm_envs(self):
+        # The t13 regression: a patched vllm.envs reported True while the
+        # operator set the switch to 0, so degradation still happened.
+        self._set_env(True)
+        with patch.dict(os.environ, {_ENV_VAR: "0"}):
+            self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+
+    def test_invalid_process_env_value_is_rejected(self):
+        self._del_env()
+        with patch.dict(os.environ, {_ENV_VAR: "maybe"}), self.assertRaisesRegex(ValueError, _ENV_VAR):
+            resolve_store_failure_policy({}, **_SUPPORTED_MODE)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.logger")
+    def test_resolution_logs_effective_policy_and_source(self, mocked_logger: MagicMock):
+        self._del_env()
+        self.assertTrue(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+        mocked_logger.info.assert_called_with(
+            "store_failure_policy=%s (source=%s)",
+            "hbm_only",
+            "default",
+        )
+
+        self.assertFalse(resolve_store_failure_policy({"store_failure_policy": "preserve"}, **_SUPPORTED_MODE))
+        mocked_logger.info.assert_called_with(
+            "store_failure_policy=%s (source=%s)",
+            "preserve",
+            "extra_config",
+        )
+
+        with patch.dict(os.environ, {_ENV_VAR: "0"}):
+            self.assertFalse(resolve_store_failure_policy({}, **_SUPPORTED_MODE))
+        mocked_logger.info.assert_called_with(
+            "store_failure_policy=%s (source=%s)",
+            "preserve",
+            "env",
+        )
 
 
 class TestStoreWorkerMetadata(unittest.TestCase):

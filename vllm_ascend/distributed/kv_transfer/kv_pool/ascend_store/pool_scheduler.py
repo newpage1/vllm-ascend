@@ -1,5 +1,6 @@
 import importlib
 import math
+import os
 from typing import Any
 
 import vllm.envs as envs
@@ -52,6 +53,37 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
+_GRACEFUL_DEGRADE_ENV_VAR = "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE"
+_ENV_TRUE_VALUES = frozenset({"1", "true"})
+_ENV_FALSE_VALUES = frozenset({"0", "false"})
+
+
+def _store_failure_policy_from_process_env() -> tuple[str, str] | None:
+    """Read the graceful-degrade switch from the process environment.
+
+    Returns ``(policy, source)`` or ``None`` when the switch is unset and the
+    caller should use the ``hbm_only`` default. The raw environment is read
+    first so the rollback switch keeps working on vLLM builds that never
+    registered ``VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE``; ``vllm.envs`` is only a
+    fallback for builds that expose the value through the env module alone.
+    """
+    raw = os.environ.get(_GRACEFUL_DEGRADE_ENV_VAR)
+    if raw is not None:
+        normalized = raw.strip().lower()
+        if normalized in _ENV_FALSE_VALUES:
+            return "preserve", "env"
+        if normalized in _ENV_TRUE_VALUES:
+            return "hbm_only", "env"
+        raise ValueError(
+            f"{_GRACEFUL_DEGRADE_ENV_VAR}={raw!r} is invalid; "
+            "expected one of 0/1/false/true "
+            "(0 and false keep the legacy preserve semantics)"
+        )
+    if not getattr(envs, _GRACEFUL_DEGRADE_ENV_VAR, True):
+        return "preserve", "env"
+    return None
+
+
 def resolve_store_failure_policy(
     extra_config: dict,
     *,
@@ -65,10 +97,12 @@ def resolve_store_failure_policy(
     ``preserve``) > default ``hbm_only``. The hbm_only default is a user
     decision (reliability over upstream consistency); setting the env to 0
     or the extra config to ``preserve`` restores the legacy fatal
-    semantics. The env is read through ``vllm.envs`` with an hbm_only
-    fallback so this code also runs against an unpatched vLLM that does not
-    register the variable; on such a vLLM only the explicit extra config
-    can select ``preserve``.
+    semantics. The switch is read from the process environment first, so it
+    also works on vLLM builds that never registered
+    ``VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE`` (for example the 0.32 release
+    shipped in Ascend images); ``vllm.envs`` is still consulted when the
+    variable is not set in the environment, for compatibility with patched
+    vLLM builds.
 
     The fallback only changes how a failed *store* (PUT) is handled, and that
     path does not depend on the load mode: the sending thread quiesces, the
@@ -86,15 +120,16 @@ def resolve_store_failure_policy(
     they keep the fatal semantics with a loud warning unless the policy was set
     explicitly, in which case startup fails fast instead of silently degrading.
     """
-    policy = extra_config.get(
-        "store_failure_policy",
-        "hbm_only" if getattr(envs, "VLLM_KV_CONNECTOR_GRACEFUL_DEGRADE", True) else "preserve",
-    )
+    if "store_failure_policy" in extra_config:
+        policy, source = extra_config["store_failure_policy"], "extra_config"
+    else:
+        from_env = _store_failure_policy_from_process_env()
+        policy, source = from_env if from_env is not None else ("hbm_only", "default")
     if policy not in ("preserve", "hbm_only"):
         raise ValueError("store_failure_policy must be preserve or hbm_only")
     hbm_on_failure = policy == "hbm_only"
     if hbm_on_failure and (use_layerwise or tp_mismatch):
-        if "store_failure_policy" in extra_config:
+        if source == "extra_config":
             raise ValueError("store_failure_policy=hbm_only requires non-layerwise loads and matched TP")
         logger.warning(
             "store_failure_policy defaults to hbm_only, but layerwise or "
@@ -103,6 +138,11 @@ def resolve_store_failure_policy(
             "(set store_failure_policy explicitly to silence this)"
         )
         hbm_on_failure = False
+    logger.info(
+        "store_failure_policy=%s (source=%s)",
+        "hbm_only" if hbm_on_failure else "preserve",
+        source,
+    )
     return hbm_on_failure
 
 
