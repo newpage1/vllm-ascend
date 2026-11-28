@@ -448,6 +448,20 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def on_new_request(self, request: "Request") -> None:
         """Track remote KV leases from scheduler admission until receive completion."""
+        # Test helpers build this facade with __new__ and do not set the
+        # config; a missing config means "not configured", never "local_only".
+        kv_transfer_config = getattr(self, "kv_transfer_config", None)
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.get_from_extra_config("legacy_pull_mode", "preserve") == "local_only"
+        ):
+            # Cold-start guard: clear the pull flags before the base scheduler
+            # truncates or this class takes a lease / starts heartbeating.
+            params = request.kv_transfer_params
+            if params is not None:
+                params["do_remote_prefill"] = False
+                params["do_remote_decode"] = False
+            return
         super().on_new_request(request)
         params = request.kv_transfer_params
         if (

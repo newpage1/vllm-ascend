@@ -201,6 +201,9 @@ class TestSendingThreadFailureContract(unittest.TestCase):
         request = ReqMeta("req-1")
         thread.add_stored_request(request)
         thread._handle_stored_request = MagicMock(side_effect=UnknownStoreOwnership("bare false"))
+        # _handle_request always calls request_queue.task_done() in its finally,
+        # so the item it consumes must exist in the queue.
+        thread.request_queue.put(request)
 
         with self.assertRaises(UnknownStoreOwnership):
             thread._handle_request(request)
@@ -213,6 +216,9 @@ class TestSendingThreadFailureContract(unittest.TestCase):
         request = ReqMeta("req-1")
         thread.add_stored_request(request)
         thread._handle_stored_request = MagicMock(side_effect=QuiescedStoreError("put failed keys"))
+        # _handle_request always calls request_queue.task_done() in its finally,
+        # so the item it consumes must exist in the queue.
+        thread.request_queue.put(request)
 
         with self.assertRaises(QuiescedStoreError):
             thread._handle_request(request)
@@ -241,6 +247,13 @@ class TestMetadataAggregation(unittest.TestCase):
         self.assertIsInstance(merged, AscendStoreKVConnectorWorkerMetadata)
         self.assertTrue(merged.store_unavailable)
         self.assertEqual(merged.completed_events, {1: 1, 2: 1})
+
+
+class _StubKVPoolScheduler(BaseKVPoolScheduler):
+    """Concrete subclass: object.__new__ refuses abstract classes."""
+
+    def _lookup_external_hit_tokens(self, request: object, num_computed_tokens: int) -> tuple[int, bool]:
+        return 0, False
 
 
 class _ConcreteKVPoolWorker(BaseKVPoolWorker):
@@ -288,11 +301,9 @@ class TestWorkerMetadataNormalisation(unittest.TestCase):
         self.assertTrue(meta.store_unavailable)
 
 
->>>>>>> 2dc14cb5f8 (fixup! ascend-store: drain settled PUT failures and fall back to HBM)
-
 class TestSchedulerDegradedLatch(unittest.TestCase):
     def _make_scheduler(self, hbm_on_failure: bool) -> BaseKVPoolScheduler:
-        scheduler = object.__new__(BaseKVPoolScheduler)
+        scheduler = object.__new__(_StubKVPoolScheduler)
         scheduler._hbm_on_failure = hbm_on_failure
         scheduler._degraded = False
         scheduler.enable_lookup = True

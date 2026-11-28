@@ -62,6 +62,8 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.request_task_counts = defaultdict(int)
         thread.finished_request_markers = set()
         thread.request_task_counts_lock = threading.Lock()
+        thread._data_pulls = set()
+        thread._failed_pulls = set()
         return thread
 
     def test_group_transfer_and_completion(self):
@@ -135,6 +137,9 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                 self.assertFalse(thread.finished_request_markers)
                 self.assertFalse(thread.proc_not_transfer_request)
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+                expected_failed = {request_id} if outcome == "failure" else set()
+                self.assertEqual(thread.take_failed({request_id}), expected_failed)
+                self.assertEqual(thread.take_failed({request_id}), set())
 
     def test_executor_workers_bind_kv_cache_device_before_handling_requests(self):
         expected_device_index = 5
@@ -321,6 +326,111 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         )
         self.assertIn(peer_key, thread.active_peer_request_handlers)
         thread.executor.submit.assert_called_once_with(thread._handle_peer_requests, peer_key)
+
+
+class TestHybridFailedPullReporting(unittest.TestCase):
+    def _make_thread(self):
+        thread = object.__new__(KVCacheRecvingThread)
+        thread.executor = ThreadPoolExecutor(max_workers=1)
+        thread.peer_request_queues = defaultdict(deque)
+        thread.active_peer_request_handlers = set()
+        thread.peer_request_queues_lock = threading.Lock()
+        thread.request_task_counts = defaultdict(int)
+        thread.finished_request_markers = set()
+        thread.request_task_counts_lock = threading.Lock()
+        thread._data_pulls = set()
+        thread._failed_pulls = set()
+        thread.task_tracker = KVCacheTaskTracker()
+        thread.request_queue = queue.Queue()
+        thread.proc_not_transfer_request = {}
+        thread.proc_not_transfer_request_lock = threading.Lock()
+        thread.side_channel_port = 32000
+        thread.local_handshake_port = 32000
+        thread._send_done_recv_signal = MagicMock()
+        thread.use_hybrid = False
+        thread.tp_rank = 0
+        thread._prefill_pp_size = 1
+        return thread
+
+    def _enqueue(self, thread, request_id, local_block_ids):
+        thread.add_request(
+            request_id=request_id,
+            remote_request_id=f"prefill-{request_id}",
+            local_block_ids=local_block_ids,
+            remote_block_ids=[[1]],
+            remote_engine_id="prefill",
+            remote_host="192.0.2.1",
+            remote_handshake_port=31002,
+            offset=0,
+            tp_num_need_pulls=1,
+            all_task_done=True,
+        )
+        req_meta = thread.request_queue.get_nowait()
+        thread.task_tracker.add_req_to_process(request_id)
+        thread._mark_request_task_submitted(req_meta)
+        return req_meta
+
+    def test_failed_data_pull_is_reported_through_take_failed(self):
+        thread = self._make_thread()
+        self.addCleanup(thread.executor.shutdown, wait=True)
+        req_meta = self._enqueue(thread, "decode-failed", [[2]])
+        with patch.object(type(thread), "_transfer_kv_cache", side_effect=RuntimeError("pull failed")):
+            thread._handle_request(req_meta)
+        self.assertEqual(thread.take_failed({"decode-failed"}), {"decode-failed"})
+        self.assertEqual(thread.take_failed({"decode-failed"}), set())
+        self.assertFalse(thread._data_pulls)
+        self.assertFalse(thread._failed_pulls)
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+
+    def test_notification_only_task_failure_is_not_reported_as_failed_pull(self):
+        thread = self._make_thread()
+        self.addCleanup(thread.executor.shutdown, wait=True)
+        req_meta = self._enqueue(thread, "decode-notify", ([], []))
+        with patch.object(type(thread), "_transfer_kv_cache", side_effect=RuntimeError("unexpected")):
+            thread._handle_request(req_meta)
+        self.assertEqual(thread.take_failed({"decode-notify"}), set())
+
+
+class TestHybridLocalOnlyRouting(unittest.TestCase):
+    def _request(self, params):
+        return MockRequest("req", [1, 2, 3], params, RequestStatus.WAITING_FOR_REMOTE_KVS)
+
+    def test_local_only_clears_pull_flags_without_delegating(self):
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector._local_only = True
+        connector.connector_scheduler = MagicMock()
+        params = {"do_remote_prefill": True, "do_remote_decode": True}
+        connector.on_new_request(self._request(params))
+        self.assertFalse(params["do_remote_prefill"])
+        self.assertFalse(params["do_remote_decode"])
+        connector.connector_scheduler.on_new_request.assert_not_called()
+
+    def test_preserve_mode_delegates_to_scheduler(self):
+        connector = MooncakeConnector.__new__(MooncakeConnector)
+        connector._local_only = False
+        connector.connector_scheduler = MagicMock()
+        params = {"do_remote_prefill": True, "do_remote_decode": True}
+        request = self._request(params)
+        connector.on_new_request(request)
+        connector.connector_scheduler.on_new_request.assert_called_once_with(request)
+        self.assertTrue(params["do_remote_prefill"])
+        self.assertTrue(params["do_remote_decode"])
+
+
+class TestHybridTransferResults(unittest.TestCase):
+    def test_worker_reports_failed_data_pulls(self):
+        worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+        worker.kv_role = "kv_consumer"
+        recv_thread = object.__new__(KVCacheRecvingThread)
+        recv_thread._failed_pulls = {"failed"}
+        recv_thread.request_task_counts_lock = threading.Lock()
+        worker.kv_recv_thread = recv_thread
+        worker.get_finished = MagicMock(return_value=({"sent"}, {"failed", "ok"}))
+        results = worker.get_transfer_results()
+        self.assertEqual(results.finished_sending, {"sent"})
+        self.assertEqual(results.finished_recving, {"failed", "ok"})
+        self.assertEqual(results.failed_recving, {"failed"})
+        worker.get_finished.assert_called_once_with()
 
 
 class TestMooncakeHybridConnectorWorker(unittest.TestCase):

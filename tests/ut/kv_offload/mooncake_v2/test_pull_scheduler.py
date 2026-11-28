@@ -2060,3 +2060,13 @@ def test_default_producer_lease_lasts_120_seconds_and_renews_for_80(monkeypatch)
     assert thread.get_and_clear_finished_requests() == set()
     clock.return_value = 140.0
     assert thread.get_and_clear_finished_requests() == {"renewed"}
+
+
+def test_local_only_clears_pull_flags_before_lease_and_heartbeat() -> None:
+    scheduler = make_pull_scheduler()
+    scheduler.kv_transfer_config = SimpleNamespace(get_from_extra_config=MagicMock(return_value="local_only"))
+    request = make_request(kv_transfer_params={"do_remote_prefill": True, "do_remote_decode": True})
+    scheduler.on_new_request(request)
+    assert request.kv_transfer_params["do_remote_prefill"] is False
+    assert request.kv_transfer_params["do_remote_decode"] is False
+    scheduler.kv_transfer_config.get_from_extra_config.assert_called_once_with("legacy_pull_mode", "preserve")
