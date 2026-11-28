@@ -28,6 +28,27 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
 
 
+class UnknownStoreOwnership(RuntimeError):
+    """A write may still access source blocks. Do not publish a release.
+
+    Raised when a failed PUT cannot be proven quiesced: the backend returned a
+    bare ``False``/``None`` (an error code folded over an unknown number of
+    queued transfers) or raised before reporting per-key results. The connector
+    isolates the worker and keeps the blocks reserved instead of pretending the
+    data landed.
+    """
+
+
+class QuiescedStoreError(RuntimeError):
+    """Every pending source read has finished and some keys failed to store.
+
+    Only raised after a synchronous PUT returned one boolean per key and the
+    device-side reads that fed it are known to have completed, so the source
+    blocks are safe to release again. Under ``hbm_only`` this becomes the
+    signal that disables further saves and degrades the connector to HBM.
+    """
+
+
 def get_bulk_by_memory_location(
     backend: Backend,
     keys: list[str],
@@ -387,6 +408,12 @@ class KVTransferThread(threading.Thread):
                     type(e).__name__,
                     e,
                 )
+                if isinstance(e, UnknownStoreOwnership):
+                    logger.exception(
+                        "Unfenced KV store operation. Isolate this worker instead of releasing source blocks."
+                    )
+                elif getattr(self, "hbm_on_failure", False) and isinstance(e, QuiescedStoreError):
+                    logger.warning("KV store dispatcher drained; failed saves disabled for this worker.")
                 return
 
     def _handle_request(self, req_meta: Any):
@@ -540,6 +567,9 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             name="KVCacheSendingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        # Set by the pool worker once the resolved store failure policy is
+        # known; False keeps the legacy fail-fast semantics.
+        self.hbm_on_failure = False
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
         self.put_step = put_step
@@ -623,7 +653,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if self._stopping.is_set():
                 save_batch.done.set()
                 return save_batch
-            if self._fatal_error is not None:
+            if self._fatal_error is not None or (self.hbm_on_failure and self.save_disabled.is_set()):
                 logger.error("Reject KV save batch to failed thread %s: %s", self.name, self._fatal_error)
                 # No source KV is read, but completion must release Scheduler pins.
                 # Reject without registering jobs, advancing offsets, or emitting BlockStored.
@@ -639,6 +669,20 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 self.request_queue.put(request)
             self.request_queue.put(save_batch)
         return save_batch
+
+    def raise_if_failed(self) -> None:
+        """Keep a quiesced, degraded failure silent; raise everything else.
+
+        Deliberately lock-free. ``KVPoolWorker.drain_queued_saves`` polls this
+        while holding ``request_queue.all_tasks_done``, and ``run()`` holds
+        ``_request_submit_lock`` while its fatal path acknowledges the queue
+        (``task_done`` needs ``all_tasks_done``). Taking the submit lock here
+        would close that cycle. Only a reference read and a type check happen,
+        both of which are safe without the lock.
+        """
+        if self.hbm_on_failure and isinstance(self._fatal_error, QuiescedStoreError):
+            return
+        super().raise_if_failed()
 
     def is_live_store_job(self, req_meta: ReqMeta) -> bool:
         with self.done_task_lock:
@@ -737,6 +781,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
     def _handle_request_exception(self, request_data: Any):
         def finish_failed_request(failed_request: Any) -> None:
             if isinstance(failed_request, ReqMeta):
+                if self.hbm_on_failure and isinstance(self._fatal_error, UnknownStoreOwnership):
+                    # A write may still read these source blocks: acknowledge
+                    # the queue but never publish finished_sending for them.
+                    return
                 remaining = self.finish_store_job(failed_request)
                 if remaining == 0:
                     self.set_finished_request(failed_request.req_id)
@@ -800,6 +848,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
 
         req_id = req_meta.req_id
         tracked_request = False
+        release_safe = True
         try:
             tracked_request = self.is_live_store_job(req_meta)
             if not tracked_request:
@@ -811,16 +860,23 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 self._clear_retry_token_ids(req_meta)
             else:
                 self._remember_retry_token_ids(req_meta)
+        except (QuiescedStoreError, UnknownStoreOwnership) as error:
+            # The terminal state is already recorded by the raise site; letting
+            # it reach run() sets _fatal_error so fences and submissions stop
+            # before another save can touch the same blocks.
+            release_safe = not isinstance(error, UnknownStoreOwnership)
+            raise
         except Exception:
             self._remember_retry_token_ids(req_meta)
             logger.exception("Failed to store KV cache for request %s", req_id)
         finally:
-            remaining = self.finish_store_job(req_meta) if tracked_request else None
-            if tracked_request and remaining == 0:
-                self.set_finished_request(req_id)
-            if req_meta.event_id is not None:
-                with self.completed_events_lock:
-                    self.completed_events[req_meta.event_id] = 1
+            if release_safe:
+                remaining = self.finish_store_job(req_meta) if tracked_request else None
+                if tracked_request and remaining == 0:
+                    self.set_finished_request(req_id)
+                if req_meta.event_id is not None:
+                    with self.completed_events_lock:
+                        self.completed_events[req_meta.event_id] = 1
             self.request_queue.task_done()
 
     def _store_boundary_puts(self, req_meta: ReqMeta) -> bool:
@@ -853,9 +909,24 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         sizes = [boundary_values[key][1] for key in keys]
         result = self.m_store.put(keys, adds, sizes)
         if isinstance(result, list):
-            if len(result) != len(keys) or not all(result):
+            if len(result) != len(keys):
+                if self.hbm_on_failure:
+                    raise UnknownStoreOwnership(
+                        f"KV store boundary PUT returned {len(result)} results for {len(keys)} keys"
+                    )
                 return False
-        elif result is False:
+            if not all(result):
+                if self.hbm_on_failure:
+                    self.save_disabled.set()
+                    raise QuiescedStoreError(f"KV store boundary PUT returned failed keys for {req_meta.req_id}")
+                return False
+        elif result is not True:
+            # ``False`` and ``None`` both fold the outcome of an unknown number
+            # of transfers; do not publish or release on either.
+            if self.hbm_on_failure:
+                raise UnknownStoreOwnership(
+                    f"KV store boundary PUT did not report per-key success for {req_meta.req_id}"
+                )
             return False
         return True
 
@@ -1139,18 +1210,31 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
             put_result: bool | list[bool] | None
-            if self.host_memory_group_ids:
-                memory_location = (
-                    MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
-                )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
-                if put_result is None:
-                    logger.error("KV store returned no bulk PUT status for request %s", req_id)
-                    return False
-            else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+            try:
+                if self.host_memory_group_ids:
+                    memory_location = (
+                        MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
+                    )
+                    put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                else:
+                    put_result = self.m_store.put(keys, addrs, sizes)
+            except Exception as error:
+                if self.hbm_on_failure:
+                    raise UnknownStoreOwnership(
+                        f"KV store bulk PUT raised for request {req_id}; ownership unknown"
+                    ) from error
+                raise
+            if put_result is None:
+                if self.hbm_on_failure:
+                    raise UnknownStoreOwnership(f"KV store bulk PUT returned no per-key status for request {req_id}")
+                logger.error("KV store returned no bulk PUT status for request %s", req_id)
+                return False
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
+                    if self.hbm_on_failure:
+                        raise UnknownStoreOwnership(
+                            f"KV store bulk PUT returned {len(put_result)} results for {len(keys)} keys"
+                        )
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
                     return False
                 if not all(put_result):
@@ -1164,8 +1248,17 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                     ]
                     self._record_cpu_store_events(req_meta, group_id, token_len, successful_ranges)
                     logger.error("KV store backend partially failed to put request %s", req_id)
+                    if self.hbm_on_failure:
+                        self.save_disabled.set()
+                        raise QuiescedStoreError(f"KV store PUT returned failed keys for {req_id}")
                     return False
-            elif put_result is False:
+            elif put_result is not True:
+                # A bare False folds the outcome of an unknown number of
+                # transfers, so it cannot license releasing the source blocks.
+                if self.hbm_on_failure:
+                    raise UnknownStoreOwnership(
+                        f"KV store bulk PUT did not report per-key success for request {req_id}"
+                    )
                 logger.error("KV store backend failed to put request %s", req_id)
                 return False
             self._record_cpu_store_events(req_meta, group_id, token_len, stored_ranges)
