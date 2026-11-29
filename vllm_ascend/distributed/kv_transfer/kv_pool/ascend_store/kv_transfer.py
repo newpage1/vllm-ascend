@@ -907,7 +907,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        try:
+            result = self.m_store.put(keys, adds, sizes)
+        except Exception as error:
+            if self.hbm_on_failure:
+                raise UnknownStoreOwnership(
+                    f"KV store boundary PUT raised for request {req_meta.req_id}; ownership unknown"
+                ) from error
+            raise
         if isinstance(result, list):
             if len(result) != len(keys):
                 if self.hbm_on_failure:

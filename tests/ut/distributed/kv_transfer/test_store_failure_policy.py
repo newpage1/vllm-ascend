@@ -34,6 +34,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
+    ChunkedTokenDatabase,
+    KeyMetadata,
     ReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
@@ -194,6 +196,36 @@ class TestSendingThreadFailureContract(unittest.TestCase):
         with self.assertRaises(QuiescedStoreError):
             thread._store_boundary_puts(request)
         self.assertTrue(thread.save_disabled.is_set())
+
+    def test_boundary_put_exception_keeps_source_blocks_reserved(self) -> None:
+        token_database = ChunkedTokenDatabase([KeyMetadata("test", 0, 0, 0)], [16], None)
+        token_database.group_kv_caches_base_addr[0] = [0x1000]
+        token_database.group_block_len[0] = [64]
+        token_database.group_block_stride[0] = [64]
+        thread = KVCacheStoreSendingThread(MagicMock(), token_database, 16, 0)
+        thread.hbm_on_failure = True
+        thread.m_store.requires_exists_before_put = False
+        thread.m_store.put.side_effect = OSError("PUT failed after dispatch")
+        request = ReqMeta(
+            "req-1",
+            token_len_chunk=16,
+            can_save=True,
+            event_id=7,
+            boundary_puts=[(0, 1, 16)],
+            block_hashes=[bytes(32)],
+        )
+        thread.add_stored_request(request)
+        thread.request_queue.put(request)
+        queued_request = thread.request_queue.get_nowait()
+
+        with self.assertRaises(UnknownStoreOwnership) as raised:
+            thread._handle_request(queued_request)
+
+        self.assertIsInstance(raised.exception.__cause__, OSError)
+        self.assertTrue(thread.is_stored_request(request.req_id))
+        self.assertNotIn(request.req_id, thread.finished_requests)
+        self.assertEqual(thread.completed_events, {})
+        self.assertEqual(thread.request_queue.unfinished_tasks, 0)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer.logger")
     def test_handle_request_keeps_blocks_on_unknown_ownership(self, _mocked_logger: MagicMock) -> None:
